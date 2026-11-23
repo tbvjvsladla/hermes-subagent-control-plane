@@ -1,0 +1,10 @@
+{
+  "workspace": null,
+  "default_provider": "claude",
+  "discovery_timeout_seconds": 300,
+  "claude_discovery_max_turns": 16,
+  "context_files": [
+    "AGENTS.md",
+    "CLAUDE.md"
+  ]
+}

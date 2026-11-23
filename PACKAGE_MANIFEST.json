@@ -1,0 +1,104 @@
+{
+  "manifest_version": "2.0.0",
+  "package": "worker-agent-control",
+  "version": "1.5.0",
+  "inventory_excludes": [
+    "PACKAGE_MANIFEST.json",
+    ".git",
+    "config.json",
+    "__pycache__"
+  ],
+  "file_count": 18,
+  "files": [
+    {
+      "path": ".gitignore",
+      "bytes": 35,
+      "mode": "0664"
+    },
+    {
+      "path": "LICENSE",
+      "bytes": 1062,
+      "mode": "0664"
+    },
+    {
+      "path": "README.md",
+      "bytes": 5428,
+      "mode": "0664"
+    },
+    {
+      "path": "SKILL.md",
+      "bytes": 9936,
+      "mode": "0664"
+    },
+    {
+      "path": "agents/openai.yaml",
+      "bytes": 275,
+      "mode": "0664"
+    },
+    {
+      "path": "config.example.json",
+      "bytes": 187,
+      "mode": "0664"
+    },
+    {
+      "path": "references/adaptation.md",
+      "bytes": 3770,
+      "mode": "0664"
+    },
+    {
+      "path": "references/builder-write-boundary.md",
+      "bytes": 4566,
+      "mode": "0664"
+    },
+    {
+      "path": "references/execution.md",
+      "bytes": 13871,
+      "mode": "0664"
+    },
+    {
+      "path": "references/task-executor.md",
+      "bytes": 12878,
+      "mode": "0664"
+    },
+    {
+      "path": "scripts/builder_write_guard.py",
+      "bytes": 4315,
+      "mode": "0664"
+    },
+    {
+      "path": "scripts/checks/task_executor.test.mjs",
+      "bytes": 86430,
+      "mode": "0664"
+    },
+    {
+      "path": "scripts/claude_builder_hook.py",
+      "bytes": 2468,
+      "mode": "0664"
+    },
+    {
+      "path": "scripts/discover.py",
+      "bytes": 11914,
+      "mode": "0664"
+    },
+    {
+      "path": "scripts/prepare_builder_guard.py",
+      "bytes": 4158,
+      "mode": "0664"
+    },
+    {
+      "path": "scripts/run_codex.py",
+      "bytes": 9923,
+      "mode": "0664"
+    },
+    {
+      "path": "scripts/selftest_run_codex.py",
+      "bytes": 8167,
+      "mode": "0664"
+    },
+    {
+      "path": "scripts/task_executor.mjs",
+      "bytes": 59573,
+      "mode": "0664"
+    }
+  ]
+}
