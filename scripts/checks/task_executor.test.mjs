@@ -1,5 +1,6 @@
 // Checks of task_executor.mjs with EXPLICIT FAKE native child processes (test fixtures only: real spawn, real exit codes, raw files). They are not production
-// mocks, not evidence of any real model profile, availability or campaign readiness, and no real CLI, network, LLM or target project is ever started.
+// mocks, not evidence of any real model profile, availability or campaign readiness, and no real worker CLI, network, LLM or target project is ever started.
+// The write-boundary checks run the real `git` on fixture repositories created under TMPDIR.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -7,6 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { buildReceipt, judgeModel, observeClaude, observeCodex, receiptJob, resumeIsStartPlusSession, resumeJob, startJob, statusJob, validateRequest, InputError, CAPACITY } from '../task_executor.mjs';
+import { observeAgy, PROMPT_ARG_LIMIT, RESUME_REMINDER } from '../task_executor.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const EXECUTOR = path.join(HERE, '..', 'task_executor.mjs');
@@ -942,7 +944,7 @@ test('Q3: resume refuses a missing, mismatched, non-user or extra-key answer bef
   assert.deepEqual([none.code, none.state], [2, 'answer_required']);
   for (const [name, bad, pattern] of [
     ['wrong-id', answerOf({ question_id: 'q9' }), /pending question id/],
-    ['paraphrased', answerOf({ question: 'Approve the rebuild?' }), /verbatim/],
+    ['missing-question-text', answerOf({ question: '  ' }), /question must be a non-empty string/],
     ['not-user', answerOf({ source: 'orchestrator' }), /only a person/],
     ['empty', answerOf({ answer: '  ' }), /verbatim words/],
     ['local-time', answerOf({ answered_utc: '2026-11-18T09:00:00+09:00' }), /UTC/],
@@ -965,14 +967,15 @@ test('Q4: a valid answer is frozen as turns/0001/answer.json and sent verbatim o
   plan(a, [{ stdout: claudeWrapper({ result: askLine() }) }, { stdout: claudeWrapper({ result: 'built and verified' }) }]);
   write(a, { provider: claudeProvider(a), profile: profileOf(a, { model: null, effort: null }) });
   await startJob(a.job, a.requestFile, deps(a));
-  const answer = answerOf();
+  const answer = answerOf({ question: 'Rebuild with vLLM 0.34.0 — approve?' });
   const resumed = await resumeJob(a.job, a.requestFile, deps(a), undefined, writeAnswer(a, answer));
   assert.deepEqual([resumed.code, resumed.state], [0, 'returned']);
   const frozen = JSON.parse(fs.readFileSync(path.join(a.job, 'turns', '0001', 'answer.json'), 'utf8'));
-  assert.deepEqual(frozen, answer);
+  assert.deepEqual(frozen, { ...answer, question: answerOf().question });
   const second = invocation(a, 2);
   assert.ok(second.argv.includes('--resume') && second.argv.includes(SID), 'same native session');
-  assert.ok(second.stdin.includes(answer.answer) && second.stdin.includes(answer.question), 'verbatim question and answer');
+  assert.ok(second.stdin.includes(answer.answer) && second.stdin.includes(answerOf().question), 'original question and user answer');
+  assert.ok(!second.stdin.includes(answer.question), 'the worker receives its stored question');
   assert.ok(second.stdin.includes('does not widen any approval'), 'answer is not an approval');
   assert.ok(!second.stdin.includes('PUBLIC TASK PROMPT'), 'the frozen prompt is not replayed on an answer turn');
   const receipt = readReceipt(a);
@@ -1199,6 +1202,9 @@ test('P1: half-placeholder questions, status-key variants and bare question obje
   const cases = [
     ['half-placeholder-not-last', JSON.stringify({ worker_status: 'input-required', question: { id: '<짧은 고유 id>', prompt: 'DB 마이그레이션 전에 A/B 중 무엇을 쓸까요?', blocking: true } }) + '\n답을 기다리겠습니다.', 'invalid_question'],
     ['camel-key', JSON.stringify({ workerStatus: 'input-required', question: q }), 'invalid_question'],
+    ['multiline-camel-key', JSON.stringify({ workerStatus: 'input-required', question: q }, null, 2), 'invalid_question'],
+    ['prefixed-hyphen-key', 'Pending: ' + JSON.stringify({ 'worker-status': 'input-required', question: q }), 'invalid_question'],
+    ['prefixed-plus-valid', 'Pending: ' + askLine('earlier') + '\n' + askLine(), 'invalid_question'],
     ['dash-key', JSON.stringify({ 'worker-status': 'input-required', question: q }), 'invalid_question'],
     ['status-key', JSON.stringify({ status: 'input-required', question: q }), 'invalid_question'],
     ['bare-question', JSON.stringify({ question: q }), 'invalid_question'],
@@ -1223,4 +1229,475 @@ test('P3: a launch failure on the answer turn is FAIL (work already ran), and th
   const receipt = readReceipt(a);
   assert.equal(receipt.status, 'FAIL');
   assert.match(receipt.note, /answers_recorded=1; answers_delivered=0/);
+});
+
+// ====================================================================================================================
+// agy provider (AG): the prompt as one argv token, an empty stdin, stream-json events, the --conversation resume
+// ====================================================================================================================
+const AGY_MODEL = 'gemini-4-neon-medium';
+const AGY_START = ['-p', '{prompt}', '--output-format', 'stream-json', '--model', '{model}', '--effort', '{effort}'];
+const agyProvider = (a, start = AGY_START, resume = [...start, '--conversation', '{session_id}']) => ({ kind: 'agy', executable: a.exe, start_argv: start, resume_argv: resume });
+const agyRequest = (a, provider = agyProvider(a)) => ({ provider, profile: profileOf(a, { cli: 'agy-fixture', model: AGY_MODEL, effort: 'medium', expected_primary_models: [AGY_MODEL] }) });
+// the raw agy 1.5.20 shapes: `event` names the kind; init carries conversation_id at its top level, step_update and result inside their own object
+const agyInit = (model = AGY_MODEL, cid = SID) => ({ event: 'init', conversation_id: cid, init: { model, cwd: '/w', tools: ['write_file'], permission_mode: 'request-review' } });
+const agyStep = (extra = {}, cid = SID) => ({ event: 'step_update', step_update: { conversation_id: cid, step_index: 1, state: 'DONE', step_type: 'agent_response', ...extra } });
+const agyResult = (extra = {}, cid = SID) => ({ event: 'result', result: { conversation_id: cid, status: 'SUCCESS', response: 'done', num_turns: 1, usage: { input_tokens: 10, output_tokens: 5 }, duration_seconds: 1.5, ...extra } });
+const DENIED_MESSAGE = 'permission check failed for write_file "/w/x.md": user denied permission for write_file(/w/x.md)';
+const agyToolStep = (state, index, error = null) => agyStep({
+  step_index: index, state, step_type: 'tool', tool_name: 'write_file',
+  tool_info: { name: 'write_file', parameters: { Path: '/w/x.md' }, ...(error ? { error: { type: 'TOOL_ERROR', message: error } } : {}) },
+});
+const SOFT_DENY = 'jetski: no output produced — a tool required the "write_file" permission that headless mode cannot prompt for, so it was auto-denied.';
+const attemptFile = (a, n, name) => path.join(a.job, 'attempts', 'attempt-' + String(n).padStart(4, '0'), name);
+const readAttempt = (a, n, name) => JSON.parse(fs.readFileSync(attemptFile(a, n, name), 'utf8'));
+
+test('AG1: agy returns: the prompt is the {prompt} argv token, stdin is empty, the conversation is the native session, init.model is primary, denials are measured', async () => {
+  const a = area('ag1');
+  plan(a, [{ stdout: stream(agyInit(), agyStep(), agyResult()) }]);
+  write(a, agyRequest(a));
+  const result = await startJob(a.job, a.requestFile, deps(a));
+  assert.deepEqual([result.code, result.state, result.native_session_id, result.permission_denials], [0, 'returned', SID, 0]);
+  const seen = invocation(a, 1);
+  assert.deepEqual(seen.argv, ['-p', 'PUBLIC TASK PROMPT\n', '--output-format', 'stream-json', '--model', AGY_MODEL, '--effort', 'medium']);
+  assert.equal(seen.stdin, '');
+  assert.deepEqual(readAttempt(a, 1, 'launch.json').argv, [a.exe, ...seen.argv], 'the filled prompt is on record in launch.json');
+  assert.deepEqual([jobJson(a).observed.models, jobJson(a).observed.model_check], [[AGY_MODEL], 'MATCH']);
+  const receipt = readReceipt(a);
+  assertReceiptShape(receipt);
+  assert.equal(receipt.status, 'PASS');
+  assert.match(receipt.note, /permission_denials=0; /);
+  const native = readAttempt(a, 1, 'native.json');
+  assert.equal(native.source_format, 'agy-stream-json');
+  assert.deepEqual(native.model_provenance.primary_models, [{ value: AGY_MODEL, source: 'agy.stream.init.model' }]);
+  assert.deepEqual([native.permission_denials, native.soft_deny_notices, native.denied_actions, native.finished_reason], [[], [], null, null]);
+  assert.equal(native.usage_raw.num_turns, 1);
+});
+
+test('AG2: a non-empty response with a permission-denied tool step is returned_with_denials; ACTIVE/ERROR of one step count once; other tool errors are not denials', async () => {
+  const a = area('ag2');
+  plan(a, [{ stdout: stream(agyInit(), agyToolStep('ACTIVE', 2), agyToolStep('ERROR', 2, DENIED_MESSAGE), agyToolStep('ERROR', 2, DENIED_MESSAGE), agyToolStep('ERROR', 3, 'file not found'), agyResult({ response: 'could not write x.md; reporting instead' })) }]);
+  write(a, agyRequest(a));
+  const result = await startJob(a.job, a.requestFile, deps(a));
+  assert.deepEqual([result.code, result.state, result.permission_denials], [0, 'returned_with_denials', 1]);
+  assert.equal(readReceipt(a).status, 'PASS');
+  assert.deepEqual(readAttempt(a, 1, 'native.json').permission_denials, [{ tool: 'write_file', parameters: { Path: '/w/x.md' }, message: DENIED_MESSAGE }]);
+});
+
+test('AG3: an empty response with a denial is permission_denied: a denied tool step, result.denied_actions only, or the stderr auto-denied notice only', async () => {
+  const cases = [
+    ['tool-step', { stdout: stream(agyInit(), agyToolStep('ERROR', 2, DENIED_MESSAGE), agyResult({ response: '' })) }, [{ tool: 'write_file', parameters: { Path: '/w/x.md' }, message: DENIED_MESSAGE }], 0],
+    ['denied-actions', { stdout: stream(agyInit(), agyResult({ response: '', denied_actions: [{ action: 'write_file', display_name: 'Edit' }] })) }, [{ tool: 'write_file', parameters: null, message: 'result.denied_actions' }], 0],
+    ['stderr-notice', { stdout: stream(agyInit(), agyResult({ response: '' })), stderr: SOFT_DENY + '\n' }, [{ tool: null, parameters: null, message: SOFT_DENY }], 1],
+  ];
+  for (const [name, step, denials, notices] of cases) {
+    const a = area('ag3-' + name);
+    plan(a, [step]);
+    write(a, agyRequest(a));
+    const result = await startJob(a.job, a.requestFile, deps(a));
+    assert.deepEqual([result.code, result.state, result.permission_denials], [1, 'permission_denied', 1], name);
+    assert.equal(readReceipt(a).status, 'FAIL', name);
+    const native = readAttempt(a, 1, 'native.json');
+    assert.deepEqual(native.permission_denials, denials, name);
+    assert.equal(native.soft_deny_notices.length, notices, name);
+  }
+  // the observed soft-deny carries all three: the tool step is the denial, the notice is kept beside it, nothing is counted twice
+  const all = observeAgy(stream(agyInit(), agyToolStep('ERROR', 2, DENIED_MESSAGE), agyResult({ response: '', denied_actions: [{ action: 'write_file' }] })), SOFT_DENY + '\n', 0, null);
+  assert.deepEqual([all.outcome, all.denials.length, all.extra.soft_deny_notices.length], ['permission_denied', 1, 1]);
+});
+
+test('AG4: another ERROR is native_error with its error; an empty SUCCESS, another status, a non-zero exit and a missing or broken result fail without retry', async () => {
+  const cases = [
+    ['error', { stdout: stream(agyInit(), agyResult({ status: 'ERROR', response: '', error: 'backend unavailable', finished_reason: 'error' })), exit: 1 }, 'native_error'],
+    ['empty-success', { stdout: stream(agyInit(), agyResult({ response: '  ' })) }, 'native_failure'],
+    ['other-status', { stdout: stream(agyInit(), agyResult({ status: 'CANCELLED' })) }, 'native_failure'],
+    ['nonzero-exit', { stdout: stream(agyInit(), agyResult()), exit: 2 }, 'native_failure'],
+    ['no-result', { stdout: stream(agyInit(), agyStep()) }, 'invalid_events'],
+    ['broken-json', { stdout: stream(agyInit()) + '{"event":"result",\n' }, 'invalid_events'],
+    ['empty-stdout', { stdout: '' }, 'invalid_events'],
+  ];
+  for (const [name, step, state] of cases) {
+    const a = area('ag4-' + name);
+    plan(a, [step]);
+    write(a, agyRequest(a));
+    assert.equal((await startJob(a.job, a.requestFile, deps(a))).state, state, name);
+    assert.equal(invocations(a), 1, name);
+    assert.equal(readReceipt(a).status, 'FAIL', name);
+    if (name === 'error') assert.deepEqual(readAttempt(a, 1, 'native.json').errors, ['backend unavailable']);
+  }
+});
+
+test('AG5: print_timeout is an open budget checkpoint (75, no receipt); the resume carries --conversation, the reminder in the {prompt} slot and an empty stdin', async () => {
+  const a = area('ag5');
+  plan(a, [
+    { stdout: stream(agyInit(), agyResult({ status: 'ERROR', response: '', error: 'deadline exceeded', finished_reason: 'print_timeout' })), stderr: 'AGY_ERROR: {"status":"DEADLINE_EXCEEDED","reason":"print_timeout"}\n', exit: 3 },
+    { stdout: stream(agyInit(), agyResult({ response: 'finished the rest', num_turns: 2 })) },
+  ]);
+  write(a, agyRequest(a));
+  const first = await startJob(a.job, a.requestFile, deps(a));
+  assert.deepEqual([first.code, first.state, first.open, first.receipt], [75, 'budget_exhausted', true, null]);
+  assert.equal(readAttempt(a, 1, 'native.json').finished_reason, 'print_timeout');
+  const second = await resumeJob(a.job, a.requestFile, deps(a));
+  assert.deepEqual([second.code, second.state], [0, 'returned']);
+  const resumed = invocation(a, 2);
+  assert.deepEqual(resumed.argv, ['-p', RESUME_REMINDER + 'PUBLIC TASK PROMPT\n', '--output-format', 'stream-json', '--model', AGY_MODEL, '--effort', 'medium', '--conversation', SID]);
+  assert.equal(resumed.stdin, '');
+  assert.equal(readReceipt(a).status, 'PASS');
+});
+
+test('AG6: a question stops at input_required; --answer resumes the same conversation with the answer and the stored question in the {prompt} slot, never the original prompt', async () => {
+  const a = area('ag6');
+  plan(a, [
+    { stdout: stream(agyInit(), agyResult({ response: `I need a decision.\n${askLine()}` })) },
+    { stdout: stream(agyInit(), agyResult({ response: 'built and verified', num_turns: 2 })) },
+  ]);
+  write(a, agyRequest(a));
+  const first = await startJob(a.job, a.requestFile, deps(a));
+  assert.deepEqual([first.code, first.state, first.question.id], [75, 'input_required', 'q1']);
+  const answer = answerOf({ question: 'paraphrased by the caller' });
+  const resumed = await resumeJob(a.job, a.requestFile, deps(a), undefined, writeAnswer(a, answer));
+  assert.deepEqual([resumed.code, resumed.state, resumed.native_session_id], [0, 'returned', SID]);
+  const second = invocation(a, 2);
+  assert.deepEqual(second.argv.slice(-2), ['--conversation', SID]);
+  const sent = second.argv[1];
+  assert.ok(sent.startsWith(RESUME_REMINDER) && sent.includes(answer.answer) && sent.includes(answerOf().question), 'the answer and the stored question');
+  assert.ok(!sent.includes(answer.question) && !sent.includes('PUBLIC TASK PROMPT'), 'no caller paraphrase, no replayed prompt');
+  assert.equal(second.stdin, '');
+  assert.match(readReceipt(a).note, /answers_recorded=1; answers_delivered=1/);
+});
+
+test('AG7: another id on resume, two ids in one stream, a non-UUID id or an event without its id is session_unresolved; nested ids and unknown events are not read', async () => {
+  const a = area('ag7-resume');
+  plan(a, [
+    { stdout: stream(agyInit(), agyResult({ status: 'ERROR', response: '', finished_reason: 'print_timeout' })), exit: 3 },
+    { stdout: stream(agyInit(AGY_MODEL, OTHER_SID), agyResult({}, OTHER_SID)) },
+  ]);
+  write(a, agyRequest(a));
+  assert.equal((await startJob(a.job, a.requestFile, deps(a))).state, 'budget_exhausted');
+  assert.equal((await resumeJob(a.job, a.requestFile, deps(a))).state, 'session_unresolved');
+  assert.equal(readReceipt(a).status, 'FAIL');
+  const outcome = (text, expected = null) => observeAgy(text, '', 0, expected).outcome;
+  assert.equal(outcome(stream(agyInit(), agyStep({}, OTHER_SID), agyResult())), 'session_unresolved', 'two conversations');
+  assert.equal(outcome(stream(agyInit(AGY_MODEL, 'not-a-uuid'), agyResult({}, 'not-a-uuid'))), 'session_unresolved', 'not a UUID');
+  assert.equal(outcome(stream(agyInit(), { event: 'step_update', step_update: { step_index: 1, state: 'DONE' } }, agyResult())), 'session_unresolved', 'step without id');
+  assert.equal(outcome(stream(agyInit(), agyResult({ conversation_id: undefined }))), 'session_unresolved', 'result without id');
+  assert.equal(outcome(stream(agyInit(), agyStep({ tool_info: { name: 'subagent', conversation_id: OTHER_SID } }), { event: 'heartbeat', conversation_id: OTHER_SID }, agyResult())), 'native_success');
+  assert.equal(outcome(stream(agyInit(), agyResult()), SID), 'native_success');
+});
+
+test('AG8: agy templates: forbidden tokens, the {prompt} slot, --output-format stream-json and the --conversation resume are validated; {prompt} is agy-only', () => {
+  const a = area('ag8');
+  const req = (start, resume = [...start, '--conversation', '{session_id}']) => requestOf(a, agyRequest(a, agyProvider(a, start, resume)));
+  const ok = (start, resume) => assert.doesNotThrow(() => validateRequest(req(start, resume)));
+  const bad = (request, pattern, label = pattern.source) => assert.throws(() => validateRequest(request), (e) => e instanceof InputError && pattern.test(e.message), label);
+  const rest = AGY_START.slice(2);
+  ok(AGY_START);
+  ok(AGY_START, [...AGY_START, '--conversation={session_id}']);
+  ok(AGY_START, [...AGY_START, '--resume', '{session_id}']);
+  ok(['--print', '{prompt}', '--output-format=stream-json', '--model', '{model}', '--effort', '{effort}']);
+  ok(['--prompt', '{prompt}', ...rest]);
+  for (const token of ['--continue', '-c', '--add-dir', '--remote-agent', '--remote-control', '-i', '--prompt-interactive', '--continue=x', '--add-dir=/tmp', '--remote-agent=r', '--remote-control=on', '--prompt-interactive=x', '--dangerously-skip-permissions']) {
+    bad(req([...AGY_START, token]), /forbidden argv token/, token);
+  }
+  bad(req(rest), /start template must carry \{prompt\} exactly once/, 'no {prompt}');
+  bad(req([...AGY_START, '-p', '{prompt}']), /\{prompt\} exactly once/, 'twice');
+  bad(req(['--model', '{model}', '{prompt}', '-p', '--output-format', 'stream-json', '--effort', '{effort}']), /\{prompt\} exactly once/, 'not after -p');
+  bad(req(['--prompt={prompt}', ...rest]), /\{prompt\} exactly once/, 'joined');
+  bad(req(['-p', 'x{prompt}', ...rest]), /\{prompt\} exactly once/, 'part of a token');
+  bad(req(AGY_START, [...rest, '--conversation', '{session_id}']), /resume template must carry \{prompt\}/, 'resume without {prompt}');
+  bad(req(['-p', '{prompt}', '--model', '{model}', '--effort', '{effort}']), /--output-format stream-json exactly once/, 'no output format');
+  bad(req(['-p', '{prompt}', '--output-format', 'json', '--model', '{model}', '--effort', '{effort}']), /--output-format stream-json/, 'json');
+  bad(req(['-p', '{prompt}', '--output-format=json', '--model', '{model}', '--effort', '{effort}']), /--output-format stream-json/, '=json');
+  bad(req([...AGY_START, '--output-format', 'stream-json']), /--output-format stream-json exactly once/, 'twice');
+  bad(requestOf(a, { ...agyRequest(a), provider: { kind: 'agy', executable: a.exe } }), /required/, 'no templates');
+  const nulls = profileOf(a, { model: null, effort: null });
+  bad(requestOf(a, { provider: claudeProvider(a, ['-p', '{prompt}']), profile: nulls }), /\{prompt\} is an agy placeholder/, 'claude');
+  bad(requestOf(a, { provider: { kind: 'codex', executable: a.exe, start_argv: ['exec', '--json', '-m', '{model}', '-c', 'model_reasoning_effort={effort_json}', '{prompt}'], resume_argv: ['exec', 'resume', '--json', '-m', '{model}', '-c', 'model_reasoning_effort={effort_json}', '{session_id}', '{prompt}'] } }), /\{prompt\} is an agy placeholder/, 'codex keeps -c and refuses {prompt}');
+  bad(requestOf(a, { provider: claudeProvider(a, CLAUDE_START, [...CLAUDE_START, '--conversation', '{session_id}']), profile: nulls }), /must equal the start template/, 'claude --conversation');
+  assert.ok(resumeIsStartPlusSession(AGY_START, [...AGY_START, '--conversation', '{session_id}'], 'agy'));
+  assert.ok(resumeIsStartPlusSession(AGY_START, [...AGY_START, '--conversation={session_id}'], 'agy'));
+  assert.ok(!resumeIsStartPlusSession(AGY_START, [...AGY_START, '--conversation', '{session_id}']), 'the --conversation form is agy-only');
+  assert.ok(!resumeIsStartPlusSession(AGY_START, [...AGY_START, '--conversation', '{session_id}'], 'claude'));
+  assert.ok(!resumeIsStartPlusSession(AGY_START, [...AGY_START, '--conversation', '{session_id}', '--resume={session_id}'], 'agy'), 'two resume forms');
+});
+
+test('AG9: the reminder plus the prompt must fit 100000 bytes before a job starts, an answer turn before its answer is frozen; the job stays open for a shorter answer', async () => {
+  const a = area('ag9-limit');
+  const room = PROMPT_ARG_LIMIT - Buffer.byteLength(RESUME_REMINDER, 'utf8');
+  assert.equal(PROMPT_ARG_LIMIT, 100000);
+  fs.writeFileSync(path.join(a.dir, 'prompt.txt'), 'x'.repeat(room));
+  assert.doesNotThrow(() => validateRequest(requestOf(a, agyRequest(a))), 'exactly at the limit');
+  fs.writeFileSync(path.join(a.dir, 'prompt.txt'), 'x'.repeat(room - 2) + '가');
+  assert.throws(() => validateRequest(requestOf(a, agyRequest(a))), (e) => e instanceof InputError && /100001 bytes, over the 100000-byte limit/.test(e.message), 'one byte over, counted in UTF-8 bytes');
+  assert.doesNotThrow(() => validateRequest(requestOf(a, nullProfile(a))), 'the limit is agy-only: the other providers read stdin');
+  plan(a, [{ stdout: stream(agyInit(), agyResult()) }]);
+  write(a, agyRequest(a));
+  await assert.rejects(startJob(a.job, a.requestFile, deps(a)), InputError);
+  assert.deepEqual([fs.existsSync(a.job), invocations(a)], [false, 0]);
+  const b = area('ag9-answer');
+  plan(b, [{ stdout: stream(agyInit(), agyResult({ response: askLine() })) }, { stdout: stream(agyInit(), agyResult()) }]);
+  write(b, agyRequest(b));
+  assert.equal((await startJob(b.job, b.requestFile, deps(b))).state, 'input_required');
+  await assert.rejects(resumeJob(b.job, b.requestFile, deps(b), undefined, writeAnswer(b, answerOf({ answer: '가'.repeat(34000) }))), (e) => e instanceof InputError && /the answer turn .* bytes, over the 100000-byte limit/.test(e.message));
+  assert.equal(invocations(b), 1, 'no new launch');
+  assert.equal(fs.existsSync(path.join(b.job, 'turns')), false, 'nothing frozen');
+  assert.equal(fs.existsSync(path.join(b.job, 'receipt.json')), false, 'no terminal receipt');
+  const status = statusJob(b.job);
+  assert.deepEqual([status.state, status.resume_needs_answer], ['input_required', true]);
+  const shorter = await resumeJob(b.job, b.requestFile, deps(b), undefined, writeAnswer(b, answerOf(), 'short.json'));
+  assert.deepEqual([shorter.code, shorter.state], [0, 'returned']);
+  assert.match(readReceipt(b).note, /answers_recorded=1; answers_delivered=1/);
+});
+
+test('AG10: an init model outside the expected set is identity_mismatch (FAIL, not retried)', async () => {
+  const a = area('ag10');
+  plan(a, [{ stdout: stream(agyInit('gemini-other-model'), agyResult()) }]);
+  write(a, agyRequest(a));
+  assert.equal((await startJob(a.job, a.requestFile, deps(a))).state, 'identity_mismatch');
+  assert.deepEqual([readReceipt(a).status, invocations(a), jobJson(a).observed.models], ['FAIL', 1, ['gemini-other-model']]);
+});
+
+// ====================================================================================================================
+// write boundary (WB): the Git baseline and after-state of every attempt, read on an index copy; a non-ignored path changed outside, or a moved HEAD, fails
+// ====================================================================================================================
+const FIXTURE_GIT = ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null'];
+const fixtureEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+function git(cwd, ...args) {
+  const run = spawnSync('git', [...FIXTURE_GIT, ...args], { cwd, env: fixtureEnv(), encoding: 'utf8' });
+  assert.equal(run.status, 0, `git ${args.join(' ')}: ${run.stderr}`);
+  return run.stdout;
+}
+// FAKE plus four step actions in the workspace (cwd): writes {path: text, or null to delete}, renames [[from, to]], run [[cmd, ...args]] (exit 9 on
+// failure) and background [[cmd, ...args]] (left running in the process group after the fake exits)
+const WRITER_STEPS = `  for (const [cmd, ...args] of step.background ?? []) require('node:child_process').spawn(cmd, args, { stdio: 'ignore' }).unref();
+  for (const [rel, text] of Object.entries(step.writes ?? {})) {
+    if (text === null) { fs.rmSync(rel); continue; }
+    fs.mkdirSync(path.dirname(rel), { recursive: true });
+    fs.writeFileSync(rel, text);
+  }
+  for (const [from, to] of step.renames ?? []) { fs.mkdirSync(path.dirname(to), { recursive: true }); fs.renameSync(from, to); }
+  for (const [cmd, ...args] of step.run ?? []) {
+    const ran = require('node:child_process').spawnSync(cmd, args, { encoding: 'utf8' });
+    if (ran.status !== 0) { process.stderr.write(String(ran.stderr)); process.exit(9); }
+  }
+`;
+const FAKE_WRITER = FAKE.replace('  if (step.final)', WRITER_STEPS + '  if (step.final)');
+assert.notEqual(FAKE_WRITER, FAKE, 'the writer actions are spliced into the fake CLI');
+
+/** An area whose workspace is a Git repository: README.md and docs/a.md committed, `ignored/` ignored; the fake CLI can write. */
+function boundaryArea(name) {
+  const a = area(name);
+  fs.writeFileSync(a.exe, FAKE_WRITER);
+  git(a.workspace, 'init', '-q');
+  fs.mkdirSync(path.join(a.workspace, 'docs'));
+  fs.writeFileSync(path.join(a.workspace, 'README.md'), '# fixture\n');
+  fs.writeFileSync(path.join(a.workspace, 'docs', 'a.md'), 'doc a\n');
+  fs.writeFileSync(path.join(a.workspace, '.gitignore'), 'ignored/\n');
+  git(a.workspace, 'add', '-A');
+  git(a.workspace, 'commit', '-q', '-m', 'fixture');
+  return a;
+}
+const bounded = (a, extra = {}) => ({ ...nullProfile(a), write_boundary: ['out/'], ...extra });
+const boundaryOf = (a, n = 1) => readAttempt(a, n, 'boundary.json');
+
+test('WB1: a write inside the boundary returns; baseline, after-state and judgment are recorded; the real index, refs and stash list stay as they were with a stat-stale index', async () => {
+  const a = boundaryArea('wb1');
+  const later = new Date(Date.now() + 120000);
+  for (const file of ['README.md', 'docs/a.md']) fs.utimesSync(path.join(a.workspace, file), later, later);
+  const indexFile = path.join(a.workspace, '.git', 'index');
+  const keep = { index: fs.readFileSync(indexFile), refs: git(a.workspace, 'for-each-ref'), stash: git(a.workspace, 'stash', 'list') };
+  plan(a, [{ stdout: claudeWrapper(), writes: { 'out/r.md': 'report\n' } }]);
+  write(a, bounded(a));
+  const result = await startJob(a.job, a.requestFile, deps(a));
+  assert.deepEqual([result.code, result.state], [0, 'returned']);
+  const before = readAttempt(a, 1, 'git.before.json');
+  const after = readAttempt(a, 1, 'git.after.json');
+  assert.deepEqual(Object.keys(before), ['utc', 'head', 'status_z', 'stash', 'tree']);
+  assert.deepEqual([before.head, before.status_z, before.stash, after.stash], [after.head, '', '', '']);
+  assert.equal(after.status_z, '?? out/r.md\0');
+  assert.deepEqual(boundaryOf(a), {
+    write_boundary: ['out/'], before: { head: before.head, tree: before.tree, stash: '' }, after: { head: after.head, tree: after.tree, stash: '' },
+    changed_paths: ['out/r.md'], outside_paths: [], head_moved: false, violation: false, process_group_alive: false,
+  });
+  assert.equal(fs.existsSync(attemptFile(a, 1, 'boundary.diff')), false);
+  assert.equal(fs.existsSync(attemptFile(a, 1, 'git-index.tmp')), false, 'the index copy is removed');
+  const receipt = readReceipt(a);
+  assert.equal(receipt.status, 'PASS');
+  for (const name of ['git.before.json', 'git.after.json', 'boundary.json']) assert.ok(receipt.evidence.includes(attemptFile(a, 1, name)), name);
+  assert.ok(fs.readFileSync(indexFile).equals(keep.index), 'the real index is byte-identical');
+  assert.deepEqual([git(a.workspace, 'for-each-ref'), git(a.workspace, 'stash', 'list')], [keep.refs, keep.stash]);
+  // control of the fixture: the same `stash create` on the REAL index rewrites the stat-stale index, which is why the executor works on a copy
+  spawnSync('git', ['stash', 'create'], { cwd: a.workspace, env: fixtureEnv() });
+  assert.ok(!fs.readFileSync(indexFile).equals(keep.index), 'control: a real-index stash create rewrites it');
+});
+
+test('WB2: a changed tracked file outside the boundary is boundary_violation (exit 1, FAIL); the change stays and outside_paths and boundary.diff name it', async () => {
+  const a = boundaryArea('wb2');
+  plan(a, [{ stdout: claudeWrapper(), writes: { 'README.md': 'changed by the worker\n', 'out/r.md': 'ok\n' } }]);
+  write(a, bounded(a));
+  const result = await startJob(a.job, a.requestFile, deps(a));
+  assert.deepEqual([result.code, result.state], [1, 'boundary_violation']);
+  assert.equal(fs.readFileSync(path.join(a.workspace, 'README.md'), 'utf8'), 'changed by the worker\n', 'nothing is reverted');
+  const record = boundaryOf(a);
+  assert.deepEqual([record.changed_paths, record.outside_paths, record.head_moved, record.violation], [['README.md', 'out/r.md'], ['README.md'], false, true]);
+  const diff = fs.readFileSync(attemptFile(a, 1, 'boundary.diff'), 'utf8');
+  assert.match(diff, /README\.md/);
+  assert.match(diff, /^\+changed by the worker$/m);
+  const receipt = readReceipt(a);
+  assert.equal(receipt.status, 'FAIL');
+  assert.ok(receipt.evidence.includes(attemptFile(a, 1, 'boundary.diff')));
+});
+
+test('WB3: a new untracked file outside is a violation; a write under a Git-ignored path is not seen (the documented limit)', async () => {
+  const a = boundaryArea('wb3-untracked');
+  plan(a, [{ stdout: claudeWrapper(), writes: { 'notes/n.txt': 'new\n' } }]);
+  write(a, bounded(a));
+  assert.equal((await startJob(a.job, a.requestFile, deps(a))).state, 'boundary_violation');
+  assert.deepEqual(boundaryOf(a).outside_paths, ['notes/n.txt']);
+  const b = boundaryArea('wb3-ignored');
+  plan(b, [{ stdout: claudeWrapper(), writes: { 'ignored/x': 'invisible\n' } }]);
+  write(b, bounded(b));
+  assert.equal((await startJob(b.job, b.requestFile, deps(b))).state, 'returned');
+  assert.deepEqual([boundaryOf(b).changed_paths, boundaryOf(b).violation], [[], false]);
+});
+
+test('WB4: a commit moves HEAD and is a violation even when every changed path is inside', async () => {
+  const a = boundaryArea('wb4');
+  plan(a, [{ stdout: claudeWrapper(), writes: { 'out/r.md': 'x\n' }, run: [['git', ...FIXTURE_GIT, 'add', 'out/r.md'], ['git', ...FIXTURE_GIT, 'commit', '-q', '-m', 'worker commit']] }]);
+  write(a, bounded(a));
+  assert.equal((await startJob(a.job, a.requestFile, deps(a))).state, 'boundary_violation');
+  const record = boundaryOf(a);
+  assert.deepEqual([record.outside_paths, record.head_moved, record.violation], [[], true, true]);
+  assert.notEqual(record.before.head, record.after.head);
+});
+
+test('WB5: deleting a tracked file outside, or moving it inside, is a violation: the old path is kept (no rename detection)', async () => {
+  const a = boundaryArea('wb5-delete');
+  plan(a, [{ stdout: claudeWrapper(), writes: { 'docs/a.md': null } }]);
+  write(a, bounded(a));
+  assert.equal((await startJob(a.job, a.requestFile, deps(a))).state, 'boundary_violation');
+  assert.deepEqual(boundaryOf(a).outside_paths, ['docs/a.md']);
+  const b = boundaryArea('wb5-rename');
+  plan(b, [{ stdout: claudeWrapper(), renames: [['docs/a.md', 'out/a.md']] }]);
+  write(b, bounded(b));
+  assert.equal((await startJob(b.job, b.requestFile, deps(b))).state, 'boundary_violation');
+  assert.deepEqual([boundaryOf(b).changed_paths, boundaryOf(b).outside_paths], [['docs/a.md', 'out/a.md'], ['docs/a.md']]);
+});
+
+test('WB6: a malformed boundary, a workspace that is not a Git root and a non-ignored job directory inside the workspace are refused before any job directory exists', async () => {
+  const a = boundaryArea('wb6');
+  for (const value of [[], 'out/', [''], ['/abs'], ['a/../b'], ['..'], ['./out'], ['a//b'], ['out//'], ['a\\b'], ['out', 'out/'], [3], null]) {
+    assert.throws(() => validateRequest(requestOf(a, bounded(a, { write_boundary: value }))), (e) => e instanceof InputError && /write_boundary must be/.test(e.message), JSON.stringify(value));
+  }
+  const refused = async (b, override, jobDir, pattern) => {
+    fs.writeFileSync(b.requestFile, JSON.stringify(requestOf(b, override)));
+    await assert.rejects(startJob(jobDir, b.requestFile, deps(b)), (e) => e instanceof InputError && pattern.test(e.message), pattern.source);
+    assert.equal(fs.existsSync(jobDir), false, jobDir);
+  };
+  plan(a, [{ stdout: claudeWrapper() }]);
+  await refused(a, bounded(a, { write_boundary: [] }), a.job, /write_boundary must be/);
+  await refused(a, { ...bounded(a), workspace: path.join(a.workspace, 'docs') }, a.job, /root of a Git work tree/);
+  await refused(a, bounded(a), path.join(a.workspace, 'docs', 'job'), /Git-ignored path/);
+  await refused(a, bounded(a), path.join(a.workspace, 'new', 'deeper', 'job'), /Git-ignored path/);
+  assert.equal(invocations(a), 0, 'nothing launched');
+  const plain = area('wb6-not-a-repo');
+  plan(plain, [{ stdout: claudeWrapper() }]);
+  await refused(plain, bounded(plain), plain.job, /root of a Git work tree/);
+  assert.equal(invocations(plain), 0, 'nothing launched');
+  // a job directory under an ignored path is accepted, and the executor's own files there are not worker writes
+  plan(a, [{ stdout: claudeWrapper(), writes: { 'out/r.md': 'ok\n' } }]);
+  fs.mkdirSync(path.join(a.workspace, 'ignored'));
+  const inner = path.join(a.workspace, 'ignored', 'job');
+  fs.writeFileSync(a.requestFile, JSON.stringify(requestOf(a, bounded(a))));
+  assert.equal((await startJob(inner, a.requestFile, deps(a))).state, 'returned');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(inner, 'attempts', 'attempt-0001', 'boundary.json'), 'utf8')).changed_paths, ['out/r.md']);
+});
+
+test('WB7: without write_boundary the normalized request keeps exactly the ten keys; with it the value is kept verbatim and a changed boundary is changed_input on resume', async () => {
+  const a = boundaryArea('wb7');
+  assert.deepEqual(Object.keys(validateRequest(requestOf(a, nullProfile(a))).request), ['schema', 'request_identity', 'comparison_key', 'executor_id', 'evidence_mode', 'workspace', 'prompt_file', 'provider', 'profile', 'budget']);
+  assert.deepEqual(validateRequest(requestOf(a, bounded(a, { write_boundary: ['out/', 'docs/x'] }))).request.write_boundary, ['out/', 'docs/x']);
+  plan(a, [{ stdout: claudeWrapper({ subtype: 'error_max_turns', is_error: true, errors: ['Reached maximum number of turns (3)'] }), exit: 1 }, { stdout: claudeWrapper() }]);
+  const original = write(a, bounded(a));
+  assert.equal((await startJob(a.job, a.requestFile, deps(a))).state, 'budget_exhausted');
+  const { write_boundary, ...without } = original;
+  for (const changed of [{ ...original, write_boundary: ['out/', 'more/'] }, without]) {
+    fs.writeFileSync(a.requestFile, JSON.stringify(changed));
+    const refused = await resumeJob(a.job, a.requestFile, deps(a));
+    assert.deepEqual([refused.code, refused.state], [2, 'changed_input']);
+  }
+  assert.equal(invocations(a), 1, 'nothing launched by a refused resume');
+  write(a, bounded(a));
+  assert.equal((await resumeJob(a.job, a.requestFile, deps(a))).state, 'returned');
+  assert.equal(boundaryOf(a, 2).violation, false, 'the resumed attempt is judged too');
+});
+
+test('WB8: the boundary is provider-independent: a codex worker editing outside is boundary_violation', async () => {
+  const a = boundaryArea('wb8');
+  plan(a, [{ stdout: codex(SID, done), writes: { 'docs/a.md': 'edited\n' } }]);
+  write(a, { write_boundary: ['out/'] });
+  const result = await startJob(a.job, a.requestFile, deps(a));
+  assert.deepEqual([result.code, result.state, result.permission_denials], [1, 'boundary_violation', null]);
+  assert.deepEqual(boundaryOf(a).outside_paths, ['docs/a.md']);
+});
+
+test('WB9: a question line together with a write outside is boundary_violation (1, not 75) and leaves no pending question', async () => {
+  const a = boundaryArea('wb9');
+  plan(a, [{ stdout: claudeWrapper({ result: askLine() }), writes: { 'README.md': 'x\n' } }]);
+  write(a, bounded(a));
+  const result = await startJob(a.job, a.requestFile, deps(a));
+  assert.deepEqual([result.code, result.state, result.question], [1, 'boundary_violation', null]);
+  assert.equal(jobJson(a).pending_question, undefined);
+  assert.equal(readAttempt(a, 1, 'native.json').question, null);
+  assert.equal(readReceipt(a).status, 'FAIL');
+});
+
+test('WB10: when the after-state cannot be read (the worker moved .git away) the attempt is boundary_unverified (FAIL) with the Git error on record', async () => {
+  const a = boundaryArea('wb10');
+  plan(a, [{ stdout: claudeWrapper(), renames: [['.git', '.git-moved']] }]);
+  write(a, bounded(a));
+  const result = await startJob(a.job, a.requestFile, deps(a));
+  assert.deepEqual([result.code, result.state], [1, 'boundary_unverified']);
+  const record = boundaryOf(a);
+  assert.deepEqual([record.after, record.violation, record.error.step], [null, null, 'rev-parse HEAD']);
+  assert.equal(fs.existsSync(attemptFile(a, 1, 'git.after.json')), false);
+  assert.equal(readReceipt(a).status, 'FAIL');
+});
+
+test('WB11: a baseline that cannot be read launches nothing: launch_failed (boundary_baseline_failed), NOT_RUN, the Git error in exit.json', async () => {
+  const a = boundaryArea('wb11');
+  fs.writeFileSync(path.join(a.workspace, '.git', 'index'), 'not an index');
+  plan(a, [{ stdout: claudeWrapper() }]);
+  write(a, bounded(a));
+  const result = await startJob(a.job, a.requestFile, deps(a));
+  assert.deepEqual([result.code, result.state, invocations(a)], [1, 'launch_failed', 0]);
+  assert.equal(jobJson(a).attempts[0].error, 'boundary_baseline_failed');
+  const exit = readAttempt(a, 1, 'exit.json');
+  assert.deepEqual([exit.launch_error, exit.git.step], ['boundary_baseline_failed', 'status']);
+  assert.equal(fs.existsSync(attemptFile(a, 1, 'launch.json')), false, 'nothing was about to launch');
+  assert.equal(readReceipt(a).status, 'NOT_RUN');
+});
+
+test('WB12: a process-group member still running when the after-state is read is recorded (process_group_alive), as evidence only; the workspace pre-check names the Git cause', async () => {
+  const a = boundaryArea('wb12');
+  plan(a, [{ stdout: claudeWrapper(), writes: { 'out/r.md': 'ok\n' }, background: [[process.execPath, '-e', 'setTimeout(() => {}, 3000)']] }]);
+  write(a, bounded(a));
+  assert.equal((await startJob(a.job, a.requestFile, deps(a))).state, 'returned');
+  assert.deepEqual([boundaryOf(a).process_group_alive, boundaryOf(a).violation], [true, false]);
+  const plain = area('wb12-not-a-repo');
+  fs.writeFileSync(plain.requestFile, JSON.stringify(requestOf(plain, bounded(plain))));
+  await assert.rejects(startJob(plain.job, plain.requestFile, deps(plain)), (e) => e instanceof InputError && /--show-toplevel exited 128: \S/.test(e.message));
+});
+
+test('WB13: a boundary failure is never retried at capacity nor resumed from a budget checkpoint', async () => {
+  const a = boundaryArea('wb13-capacity');
+  plan(a, [{ stdout: capacityEvents(SID), exit: 1, writes: { 'README.md': 'x\n' } }, { stdout: codex(SID, done) }]);
+  write(a, { write_boundary: ['out/'], budget: { attempt_timeout_seconds: 20, additional_capacity_attempts: 2, backoff_seconds: 0, burst_seconds: 100 } });
+  assert.deepEqual([(await startJob(a.job, a.requestFile, deps(a))).state, invocations(a)], ['boundary_violation', 1]);
+  const b = boundaryArea('wb13-agy-budget');
+  plan(b, [{ stdout: stream(agyInit(), agyResult({ status: 'ERROR', response: '', finished_reason: 'print_timeout' })), exit: 3, writes: { 'docs/a.md': 'x\n' } }, { stdout: stream(agyInit(), agyResult()) }]);
+  write(b, { ...agyRequest(b), write_boundary: ['out/'] });
+  const first = await startJob(b.job, b.requestFile, deps(b));
+  assert.deepEqual([first.code, first.state, first.open], [1, 'boundary_violation', false]);
+  assert.deepEqual([(await resumeJob(b.job, b.requestFile, deps(b))).code, invocations(b)], [3, 1]);
+  assert.equal(readReceipt(b).status, 'FAIL');
 });

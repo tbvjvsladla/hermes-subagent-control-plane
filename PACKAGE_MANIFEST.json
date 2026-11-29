@@ -1,14 +1,14 @@
 {
   "manifest_version": "2.0.0",
   "package": "worker-agent-control",
-  "version": "1.5.0",
+  "version": "1.7.0",
   "inventory_excludes": [
     "PACKAGE_MANIFEST.json",
     ".git",
     "config.json",
     "__pycache__"
   ],
-  "file_count": 18,
+  "file_count": 19,
   "files": [
     {
       "path": ".gitignore",
@@ -22,17 +22,17 @@
     },
     {
       "path": "README.md",
-      "bytes": 5428,
+      "bytes": 8592,
       "mode": "0664"
     },
     {
       "path": "SKILL.md",
-      "bytes": 9936,
+      "bytes": 15384,
       "mode": "0664"
     },
     {
       "path": "agents/openai.yaml",
-      "bytes": 275,
+      "bytes": 297,
       "mode": "0664"
     },
     {
@@ -42,7 +42,7 @@
     },
     {
       "path": "references/adaptation.md",
-      "bytes": 3770,
+      "bytes": 8060,
       "mode": "0664"
     },
     {
@@ -52,12 +52,12 @@
     },
     {
       "path": "references/execution.md",
-      "bytes": 13871,
+      "bytes": 18963,
       "mode": "0664"
     },
     {
       "path": "references/task-executor.md",
-      "bytes": 12878,
+      "bytes": 20852,
       "mode": "0664"
     },
     {
@@ -67,7 +67,7 @@
     },
     {
       "path": "scripts/checks/task_executor.test.mjs",
-      "bytes": 86430,
+      "bytes": 123212,
       "mode": "0664"
     },
     {
@@ -77,7 +77,7 @@
     },
     {
       "path": "scripts/discover.py",
-      "bytes": 11914,
+      "bytes": 22425,
       "mode": "0664"
     },
     {
@@ -91,13 +91,18 @@
       "mode": "0664"
     },
     {
+      "path": "scripts/selftest_discover.py",
+      "bytes": 24298,
+      "mode": "0664"
+    },
+    {
       "path": "scripts/selftest_run_codex.py",
       "bytes": 8167,
       "mode": "0664"
     },
     {
       "path": "scripts/task_executor.mjs",
-      "bytes": 59573,
+      "bytes": 80478,
       "mode": "0664"
     }
   ]

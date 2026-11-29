@@ -3,13 +3,18 @@
 //
 // Responsibilities (and only these): start / status / resume of one job; frozen immutable request + prompt identity; exclusive job directory and lock;
 // persisted startup/argv/cwd/PID/native session/events/stdout/stderr/exit BEFORE any interpretation; bounded capacity/budget checkpoints that resume the SAME
-// native session; an execution receipt whose PASS/FAIL/NOT_RUN reports the EXECUTION only.
+// native session; relaying a worker question and the person's verbatim answer on that session; with an optional `write_boundary`, the Git check below;
+// an execution receipt whose PASS/FAIL/NOT_RUN reports the EXECUTION only.
 //
 // It never judges domain correctness, never creates an evaluation PASS, never calls another skill/harness, never reads credentials, never writes a global or
-// auth setting, never runs a shell string (`shell: false`, argv arrays, prompt on stdin) and inherits the caller's environment/auth/native settings and
-// default permissions untouched. Node built-ins only.
+// auth setting, never runs a shell string (`shell: false`, argv arrays, prompt on stdin, or for agy as one argv token) and inherits the caller's
+// environment/auth/native settings and default permissions untouched. Node built-ins only, plus the `git` executable when a write boundary is declared.
+//
+// The write boundary reads the workspace's Git state around every attempt on a COPY of the index: the work tree, the real index and the refs are never
+// written (Git only adds objects to its object database). An attempt that changed a non-ignored work-tree path outside the boundary, or moved HEAD, fails;
+// nothing is reverted. Writes under Git-ignored paths and changes to refs other than HEAD are not seen.
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -31,7 +36,15 @@ const FORBIDDEN_TOKENS = new Set([
   '--last', '--dangerously-skip-permissions', '--dangerously-bypass-approvals-and-sandbox',
   '--ignore-user-config', '--ignore-rules', '--yolo', 'bypassPermissions',
 ]);
-const PLACEHOLDERS = new Set(['model', 'effort', 'effort_json', 'session_id', 'final_file', 'max_turns', 'workspace']);
+/** agy-only: last-conversation resume, extra write roots, remote execution and interactive modes. */
+const AGY_FORBIDDEN_TOKENS = new Set(['--continue', '-c', '--add-dir', '--remote-agent', '--remote-control', '-i', '--prompt-interactive']);
+const PROMPT_FLAGS = new Set(['-p', '--print', '--prompt']);
+/**
+ * agy receives the prompt as ONE argv token. Linux caps one argument at MAX_ARG_STRLEN (32 pages: 128 KiB with 4 KiB pages, include/uapi/linux/binfmts.h),
+ * so a prompt above this is refused before anything is launched or frozen.
+ */
+export const PROMPT_ARG_LIMIT = 100000;
+const PLACEHOLDERS = new Set(['model', 'effort', 'effort_json', 'session_id', 'final_file', 'max_turns', 'workspace', 'prompt']);
 const CODEX_START = ['exec', '--json', '-m', '{model}', '-c', 'model_reasoning_effort={effort_json}', '-o', '{final_file}', '-'];
 const CODEX_RESUME = ['exec', 'resume', '--json', '-m', '{model}', '-c', 'model_reasoning_effort={effort_json}', '-o', '{final_file}', '{session_id}', '-'];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -121,16 +134,19 @@ const EFFORT_FLAG = (t) => t === '--effort' || t.startsWith('--effort=') || t.in
 /**
  * ORDERED comparison: removing ONLY the provider's resume verb/flag and the session placeholder from the resume template must give the start template exactly
  * (same tokens, same order, same flag/value associations, repeated flags included). Accepted resume forms: the verb `resume` + a standalone `{session_id}`
- * (codex exec resume), an adjacent pair `--resume|-r {session_id}`, or the single token `--resume={session_id}`. No sorting, no multiset equivalence.
+ * (codex exec resume), an adjacent pair `--resume|-r {session_id}`, or the single token `--resume={session_id}`. For `kind` agy the pair
+ * `--conversation {session_id}` and the token `--conversation={session_id}` are accepted as well. No sorting, no multiset equivalence.
  */
-export function resumeIsStartPlusSession(start, resume) {
+export function resumeIsStartPlusSession(start, resume, kind = null) {
   const same = (a, b) => a.length === b.length && a.every((t, i) => t === b[i]);
   const at = (fn) => resume.map((t, i) => (fn(t, i) ? i : -1)).filter((i) => i >= 0);
   const without = (drop) => resume.filter((_, i) => !drop.includes(i));
+  const pairFlags = kind === 'agy' ? ['--resume', '-r', '--conversation'] : ['--resume', '-r'];
+  const joinedTokens = kind === 'agy' ? ['--resume={session_id}', '--conversation={session_id}'] : ['--resume={session_id}'];
   const ids = at((t) => t === '{session_id}');
   const verbs = at((t) => t === 'resume');
-  const pairs = at((t, i) => (t === '--resume' || t === '-r') && resume[i + 1] === '{session_id}');
-  const joined = at((t) => t === '--resume={session_id}');
+  const pairs = at((t, i) => pairFlags.includes(t) && resume[i + 1] === '{session_id}');
+  const joined = at((t) => joinedTokens.includes(t));
   const forms = [];
   if (verbs.length === 1 && ids.length === 1 && !pairs.length && !joined.length) forms.push(without([verbs[0], ids[0]]));
   if (pairs.length === 1 && !verbs.length && ids.length === 1 && !joined.length) forms.push(without([pairs[0], pairs[0] + 1]));
@@ -138,13 +154,56 @@ export function resumeIsStartPlusSession(start, resume) {
   return forms.length === 1 && same(forms[0], start);
 }
 
-/** Strict validation of the immutable input; returns the normalized request (templates filled in for the codex provider). */
+/** A long agy flag is refused in its `=` form too (`--add-dir=/x`); a short one is an exact token. */
+const agyForbidden = (t) => AGY_FORBIDDEN_TOKENS.has(t) || (t.startsWith('--') && AGY_FORBIDDEN_TOKENS.has(t.split('=', 1)[0]));
+
+/** The agy prompt is one argv token: `text`, a text the job will send, over PROMPT_ARG_LIMIT UTF-8 bytes is an input error naming it as `what`. */
+function boundArgvPrompt(kind, text, what) {
+  if (kind !== 'agy') return;
+  const bytes = Buffer.byteLength(text, 'utf8');
+  if (bytes > PROMPT_ARG_LIMIT) throw new InputError(`the agy prompt travels as one argv token: ${what} is ${bytes} bytes, over the ${PROMPT_ARG_LIMIT}-byte limit`);
+}
+
+/** `--output-format stream-json` (a pair, or the single `=` token) exactly once: the only agy output observeAgy reads. */
+function streamJsonOnce(tail) {
+  const at = tail.flatMap((t, i) => (t === '--output-format' || t.startsWith('--output-format=') ? [i] : []));
+  if (at.length !== 1) return false;
+  return tail[at[0]] === '--output-format' ? tail[at[0] + 1] === 'stream-json' : tail[at[0]] === '--output-format=stream-json';
+}
+
+/** `{prompt}` exactly once, as a whole token right after -p/--print/--prompt (never part of a token). */
+function promptSlotOk(tail) {
+  const at = tail.flatMap((t, i) => (t.includes('{prompt}') ? [i] : []));
+  return at.length === 1 && tail[at[0]] === '{prompt}' && PROMPT_FLAGS.has(tail[at[0] - 1]);
+}
+
+/** write_boundary: a non-empty array of workspace-relative path prefixes, matched by whole path segments; returned without the optional trailing '/'. */
+function boundaryPrefixes(value) {
+  const rule = 'write_boundary must be a non-empty array of distinct workspace-relative paths (no absolute path, no backslash, no "", "." or ".." segment)';
+  if (!Array.isArray(value) || value.length === 0) throw new InputError(rule);
+  const prefixes = value.map((entry) => {
+    if (!nonEmpty(entry) || path.posix.isAbsolute(entry) || entry.includes('\\')) throw new InputError(`${rule}: ${JSON.stringify(entry)}`);
+    const prefix = entry.endsWith('/') ? entry.slice(0, -1) : entry;
+    if (prefix.split('/').some((s) => s === '' || s === '.' || s === '..')) throw new InputError(`${rule}: ${JSON.stringify(entry)}`);
+    return prefix;
+  });
+  if (new Set(prefixes).size !== prefixes.length) throw new InputError(`${rule}: a duplicate after removing the trailing '/'`);
+  return prefixes;
+}
+
+/**
+ * Strict validation of the immutable input. Returns `{ request, workspace_real, prompt_text, prompt_sha256, boundary }`: the normalized request (templates
+ * filled in for the codex provider) and `boundary`, the write_boundary prefixes without a trailing '/' (null without the key).
+ */
 export function validateRequest(raw, baseDir = process.cwd()) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new InputError('the request is not an object');
   const needed = ['schema', 'request_identity', 'comparison_key', 'executor_id', 'evidence_mode', 'workspace', 'prompt_file', 'provider', 'profile', 'budget'];
-  const extra = Object.keys(raw).filter((k) => !needed.includes(k));
+  const extra = Object.keys(raw).filter((k) => !needed.includes(k) && k !== 'write_boundary');
   const missing = needed.filter((k) => !(k in raw));
-  if (extra.length || missing.length) throw new InputError(`request keys must be exactly: ${needed.join(', ')} (extra: ${extra}; missing: ${missing})`);
+  if (extra.length || missing.length) {
+    throw new InputError(`request keys must be exactly: ${needed.join(', ')}, plus the optional write_boundary (extra: ${extra}; missing: ${missing})`);
+  }
+  const boundary = 'write_boundary' in raw ? boundaryPrefixes(raw.write_boundary) : null;
   if (raw.schema !== SCHEMA) throw new InputError(`schema must be ${SCHEMA}`);
   if (raw.request_identity === null || raw.request_identity === undefined) throw new InputError('request_identity must be present (opaque, echoed unchanged)');
   for (const key of ['comparison_key', 'executor_id']) if (!nonEmpty(raw[key])) throw new InputError(`${key} must be a non-empty string`);
@@ -172,7 +231,7 @@ export function validateRequest(raw, baseDir = process.cwd()) {
   if (!provider || typeof provider !== 'object' || Array.isArray(provider)) throw new InputError('provider must be an object');
   const pextra = Object.keys(provider).filter((k) => !['kind', 'executable', 'start_argv', 'resume_argv'].includes(k));
   if (pextra.length) throw new InputError(`provider has unknown keys: ${pextra}`);
-  if (!['codex', 'claude'].includes(provider.kind)) throw new InputError('provider.kind must be codex or claude (the two event parsers)');
+  if (!['codex', 'claude', 'agy'].includes(provider.kind)) throw new InputError('provider.kind must be codex, claude or agy (the three event parsers)');
   if (!nonEmpty(provider.executable)) throw new InputError('provider.executable must be a non-empty string');
   let start = provider.start_argv;
   let resume = provider.resume_argv;
@@ -185,13 +244,22 @@ export function validateRequest(raw, baseDir = process.cwd()) {
   resume = tokensOf(resume);
   for (const token of [...start, ...resume]) {
     if (FORBIDDEN_TOKENS.has(token) || /^--permission-mode=bypass/i.test(token)) throw new InputError(`forbidden argv token: ${token}`);
+    if (provider.kind === 'agy' && agyForbidden(token)) throw new InputError(`forbidden argv token for agy: ${token}`);
   }
   const startHolders = placeholdersIn(start);
   const resumeHolders = placeholdersIn(resume);
   if (startHolders.has('session_id')) throw new InputError('a start template cannot carry {session_id}');
   if (!resumeHolders.has('session_id')) throw new InputError('a resume template must carry {session_id} (never --last)');
+  if (provider.kind === 'agy') {
+    for (const [which, tail] of [['start', start], ['resume', resume]]) {
+      if (!promptSlotOk(tail)) throw new InputError(`the agy ${which} template must carry {prompt} exactly once, as its own token right after -p, --print or --prompt`);
+      if (!streamJsonOnce(tail)) throw new InputError(`the agy ${which} template must carry --output-format stream-json exactly once`);
+    }
+  } else if (startHolders.has('prompt') || resumeHolders.has('prompt')) {
+    throw new InputError('{prompt} is an agy placeholder: the other providers receive the prompt on stdin');
+  }
   // ORDERED: resume = start + only the resume verb/flag and {session_id}
-  if (!resumeIsStartPlusSession(start, resume)) {
+  if (!resumeIsStartPlusSession(start, resume, provider.kind)) {
     throw new InputError('the resume template must equal the start template (same tokens, same order) plus only the resume verb/flag and {session_id}');
   }
 
@@ -243,11 +311,16 @@ export function validateRequest(raw, baseDir = process.cwd()) {
   }
   if (startHolders.has('max_turns') && !isInt(budget.max_turns, 1)) throw new InputError('the templates carry {max_turns}: budget.max_turns must be an integer >= 1');
 
+  const promptText = promptBytes.toString('utf8');
+  // the longest text the job itself sends is a checkpoint resume: a start that could not be resumed is refused here
+  boundArgvPrompt(provider.kind, resumeTurnText(promptText), 'the resume reminder plus the prompt');
+  // an absent write_boundary stays absent: a request frozen before the key existed keeps its request_sha256 and frozen request on resume
   return {
     request: { ...raw, provider: { kind: provider.kind, executable: provider.executable, start_argv: start, resume_argv: resume } },
     workspace_real: workspace,
-    prompt_text: promptBytes.toString('utf8'),
+    prompt_text: promptText,
     prompt_sha256: sha256(promptBytes),
+    boundary,
   };
 }
 
@@ -319,14 +392,8 @@ export function observeCodex(text, code, expectedSession) {
   return { outcome, session: distinct[0], primary, usage_models: [], child_models: [], errors, format: 'codex-jsonl', final_text: lastMessage, denials: null };
 }
 
-/** One JSON object (the `--output-format json` wrapper) or JSONL (`--output-format stream-json`); null when neither parses. */
-function parseClaudeOutput(text) {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  try {
-    const value = JSON.parse(trimmed);
-    if (value && typeof value === 'object' && !Array.isArray(value)) return { format: 'wrapper', events: [value] };
-  } catch { /* maybe JSONL */ }
+/** The events of a JSONL text ([] for an empty one), or null when any non-empty line is not a JSON object. */
+function jsonLines(text) {
   const events = [];
   for (const line of text.split('\n')) {
     if (line.trim() === '') continue;
@@ -335,7 +402,19 @@ function parseClaudeOutput(text) {
     if (!event || typeof event !== 'object' || Array.isArray(event)) return null;
     events.push(event);
   }
-  return events.length ? { format: 'stream-json', events } : null;
+  return events;
+}
+
+/** One JSON object (the `--output-format json` wrapper) or JSONL (`--output-format stream-json`); null when neither parses. */
+function parseClaudeOutput(text) {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  try {
+    const value = JSON.parse(trimmed);
+    if (value && typeof value === 'object' && !Array.isArray(value)) return { format: 'wrapper', events: [value] };
+  } catch { /* maybe JSONL */ }
+  const events = jsonLines(text);
+  return events?.length ? { format: 'stream-json', events } : null;
 }
 
 /**
@@ -394,6 +473,72 @@ export function observeClaude(text, code, expectedSession) {
   return final(nominal ? 'native_success' : 'native_failure');
 }
 
+/** Where each agy event carries its own `conversation_id`; other event kinds are skipped. */
+const AGY_SESSION_HOLDERS = new Map([['init', (e) => e], ['step_update', (e) => e.step_update], ['result', (e) => e.result]]);
+
+/**
+ * agy `--output-format stream-json` as agy 1.5.20 printed it for a plain run, an ask-rule soft-deny, a deny rule, a print timeout and a resume (the `event`
+ * key names the kind). The last `result` event decides, never the exit code alone.
+ * - Session: the `conversation_id` of `init` (top level), of every `step_update` and of `result` must be one UUID, and the expected one on resume. Nested
+ *   ids (a subagent conversation inside `tool_info`) are not read.
+ * - PRIMARY model: `init.init.model` only; there are no usage_models or child_models.
+ * - Denials: every ERROR tool step whose `tool_info.error.message` starts with `permission check failed for `, once per `step_index`. Without one, the
+ *   structured `result.denied_actions` (seen beside the soft-deny), else the stderr `auto-denied` notices count as denials, so a denial reported in only
+ *   one of these places is not missed; the notices are always kept. As for Claude, a denial on a nominal success keeps the run returned with the denials on
+ *   record; otherwise the denial is the failure.
+ * - `print_timeout` is the agy turn budget, an open checkpoint like Claude's max turns. Capacity is never inferred.
+ */
+export function observeAgy(stdout, stderr, code, expectedSession) {
+  const notices = stderr.split('\n').filter((line) => line.includes('auto-denied'));
+  const events = jsonLines(stdout);
+  const result = events ? [...events].reverse().find((e) => e.event === 'result')?.result : null;
+  if (!result || typeof result !== 'object' || Array.isArray(result)) {
+    return { outcome: 'invalid_events', session: expectedSession ?? null, primary: [], usage_models: [], child_models: [], errors: [], format: 'agy-stream-json', extra: { soft_deny_notices: notices, denied_actions: null, finished_reason: null } };
+  }
+  const primary = events.filter((e) => e.event === 'init' && e.init && typeof e.init.model === 'string').map((e) => ({ value: e.init.model, source: 'agy.stream.init.model' }));
+  const usage = { usage: result.usage ?? null, num_turns: result.num_turns ?? null, duration_seconds: result.duration_seconds ?? null, scope: 'cumulative over the conversation' };
+  const extra = { soft_deny_notices: notices, denied_actions: result.denied_actions ?? null, finished_reason: result.finished_reason ?? null };
+  const base = { primary, usage_models: [], child_models: [], usage, format: 'agy-stream-json', extra };
+  const sessions = new Set();
+  let sessionBad = false;
+  for (const event of events) {
+    const holderOf = AGY_SESSION_HOLDERS.get(event.event);
+    if (!holderOf) continue;
+    const holder = holderOf(event);
+    const id = holder && typeof holder === 'object' ? holder.conversation_id : undefined;
+    if (typeof id === 'string' && UUID.test(id)) sessions.add(id);
+    else sessionBad = true;
+  }
+  if (sessionBad || sessions.size !== 1 || (expectedSession && [...sessions][0] !== expectedSession)) {
+    return { ...base, outcome: 'session_unresolved', session: expectedSession ?? null, errors: [] };
+  }
+  const steps = new Set();
+  let denials = [];
+  for (const event of events) {
+    const step = event.event === 'step_update' ? event.step_update : null;
+    const info = step?.tool_info && typeof step.tool_info === 'object' ? step.tool_info : null;
+    const message = info?.error && typeof info.error === 'object' ? info.error.message : null;
+    if (step?.state !== 'ERROR' || typeof message !== 'string' || !message.startsWith('permission check failed for ')) continue;
+    if (Number.isInteger(step.step_index)) {
+      if (steps.has(step.step_index)) continue;
+      steps.add(step.step_index);
+    }
+    denials.push({ tool: info.name ?? step.tool_name ?? null, parameters: info.parameters ?? null, message });
+  }
+  const deniedActions = Array.isArray(result.denied_actions) ? result.denied_actions : [];
+  if (!denials.length && deniedActions.length) {
+    denials = deniedActions.map((a) => ({ tool: (a && typeof a === 'object' ? a.action : null) ?? null, parameters: null, message: 'result.denied_actions' }));
+  } else if (!denials.length) {
+    denials = notices.map((line) => ({ tool: null, parameters: null, message: line }));
+  }
+  const response = result.response;
+  const final = (outcome) => ({ ...base, outcome, session: [...sessions][0], errors: nonEmpty(result.error) ? [result.error] : [], denials, final_text: typeof response === 'string' ? response : null });
+  const nominal = code === 0 && result.status === 'SUCCESS' && (nonEmpty(response) || result.structured_output != null);
+  if (denials.length) return final(nominal ? 'native_success' : 'permission_denied');
+  if (result.status === 'ERROR') return final(result.finished_reason === 'print_timeout' ? 'budget_exhausted' : 'native_error');
+  return final(nominal ? 'native_success' : 'native_failure');
+}
+
 /**
  * The worker's own stop-and-ask line, read FAIL-CLOSED: a worker question must never silently become a terminal success.
  * - A JSON-object line is a question attempt when its `worker_status` normalises (letters only, case-folded) to `inputrequired`, or when it carries
@@ -401,7 +546,7 @@ export function observeClaude(text, code, expectedSession) {
  * - A line whose question id or prompt is a `<...>` placeholder is a quoted template and ignored, unless it is the last line (then it is invalid).
  * - One attempt that is exact (`worker_status` spelled `input-required`, `question` with exactly id/prompt/blocking) on the last non-empty line (a single
  *   closing ``` fence line after it is tolerated) is `{ question }`. Anything else that looks like an attempt is `{ invalid }`.
- * - Tripwire: when no line-level attempt exists, any remaining text that mentions a worker_status of input-required (any quoting, spacing, separator or
+ * - Tripwire: any remaining text that mentions a worker_status of input-required (any quoting, spacing, separator or
  *   case, fenced, prefixed or pretty-printed) is `{ invalid }`, never success. Plain prose without that marker is not a question.
  */
 export function parseQuestion(text) {
@@ -410,7 +555,7 @@ export function parseQuestion(text) {
   let lastIndex = lines.length - 1;
   if (lastIndex > 0 && lines[lastIndex] === '```') lastIndex -= 1;
   const placeholder = (v) => typeof v === 'string' && /^<.*>$/.test(v.trim());
-  const ignored = new Set();
+  const recognizedLines = new Set();
   const attempts = [];
   lines.forEach((line, index) => {
     if (!line.startsWith('{') || !line.endsWith('}')) return;
@@ -423,17 +568,16 @@ export function parseQuestion(text) {
     const hasQuestion = q && typeof q === 'object' && !Array.isArray(q);
     const statusLike = statusKey !== null && String(value[statusKey]).toLowerCase().replace(/[^a-z]/g, '') === 'inputrequired';
     if (!statusLike && !(hasQuestion && (statusKey !== null || 'prompt' in q))) return;
-    if (hasQuestion && placeholder(q.id) && placeholder(q.prompt) && index !== lastIndex) { ignored.add(index); return; }
+    recognizedLines.add(index);
+    if (hasQuestion && placeholder(q.id) && placeholder(q.prompt) && index !== lastIndex) return;
     attempts.push({ value, index, statusKey });
   });
-  if (!attempts.length) {
-    const rest = lines.filter((_, i) => !ignored.has(i)).join('\n');
-    if (/worker_status["'`]?\s*[:=]\s*["'`]?\s*input[\W_]*required/i.test(rest)) {
-      return { invalid: 'an input-required marker appears but not as one exact single-line JSON object on the last line' };
-    }
-    return null;
-  }
   if (attempts.length > 1) return { invalid: 'more than one question line: ask one question at a time' };
+  const remaining = lines.filter((_, index) => !recognizedLines.has(index)).join('\n');
+  if (/worker[\W_]*status["'`]?\s*[:=]\s*["'`]?\s*input[\W_]*required/i.test(remaining)) {
+    return { invalid: 'an input-required marker appears outside the single allowed question line' };
+  }
+  if (!attempts.length) return null;
   const [{ value, index, statusKey }] = attempts;
   if (statusKey !== 'worker_status' || value.worker_status !== QUESTION_STATUS) return { invalid: `the key must be exactly worker_status and its value exactly "${QUESTION_STATUS}"` };
   if (index !== lastIndex) return { invalid: 'the input-required line must be the last non-empty line of the final message (nothing after it)' };
@@ -448,7 +592,7 @@ export function parseQuestion(text) {
   return { question: { id: q.id, prompt: q.prompt, blocking: q.blocking } };
 }
 
-/** The person's answer to the pending question, checked against the recorded question (verbatim); it never carries an approval of its own. */
+/** Bind the answer to the pending question ID and use the worker's recorded prompt for transport. */
 export function validateAnswer(raw, pending) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new InputError('the answer is not an object');
   const extra = Object.keys(raw).filter((k) => !ANSWER_KEYS.includes(k));
@@ -456,12 +600,12 @@ export function validateAnswer(raw, pending) {
   if (extra.length || missing.length) throw new InputError(`answer keys must be exactly: ${ANSWER_KEYS.join(', ')} (extra: ${extra}; missing: ${missing})`);
   if (raw.source !== 'user') throw new InputError('answer.source must be "user": only a person answers a worker question (a caller correction is a new instruction, not an answer)');
   if (raw.question_id !== pending.id) throw new InputError(`answer.question_id must be the pending question id ${pending.id}`);
-  if (raw.question !== pending.prompt) throw new InputError('answer.question must repeat the pending question verbatim');
+  if (!nonEmpty(raw.question)) throw new InputError('answer.question must be a non-empty string');
   if (!nonEmpty(raw.answer)) throw new InputError('answer.answer must be the non-empty verbatim words of the person');
   if (typeof raw.answered_utc !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(raw.answered_utc) || Number.isNaN(Date.parse(raw.answered_utc))) {
     throw new InputError('answer.answered_utc must be an ISO UTC time YYYY-MM-DDTHH:MM:SS[.fff]Z');
   }
-  return raw;
+  return { ...raw, question: pending.prompt };
 }
 
 function answerBlock(answer) {
@@ -477,6 +621,11 @@ function answerBlock(answer) {
     '',
   ].join('\n');
 }
+
+/** What a checkpoint resume sends: the resume reminder and the frozen prompt. */
+const resumeTurnText = (promptText) => RESUME_REMINDER + promptText;
+/** What an answer turn sends: the resume reminder and the answer block, never the frozen prompt again (it is already in the native session). */
+const answerTurnText = (answer) => RESUME_REMINDER + answerBlock(answer);
 
 /** The primary-model verdict against the caller-frozen exact expectation; never inferred from usage, never an alias lookup. */
 export function judgeModel(primary, expected) {
@@ -535,7 +684,9 @@ function evidenceList(root, job) {
   const files = [paths(root).request, paths(root).prompt, paths(root).job];
   job.attempts.forEach((a, i) => {
     const dir = path.join(paths(root).attempts, 'attempt-' + String(i + 1).padStart(4, '0'));
-    for (const name of ['launch.json', 'process.json', 'exit.json', 'stdout.log', 'stderr.log', 'final.txt', 'native.json']) files.push(path.join(dir, name));
+    for (const name of ['launch.json', 'process.json', 'exit.json', 'stdout.log', 'stderr.log', 'final.txt', 'native.json', 'git.before.json', 'git.after.json', 'boundary.json', 'boundary.diff']) {
+      files.push(path.join(dir, name));
+    }
   });
   for (const t of job.turns ?? []) files.push(t.file);
   return files.filter((f) => fs.existsSync(f));
@@ -584,24 +735,180 @@ function persist(root, job) {
   saveAtomic(paths(root).job, job);
 }
 
+// ---------------------------------------------------------------------------------------------------------------- write boundary (Git)
+const GIT_LOCATION_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE'];
+const GIT_MAX_BUFFER = 256 * 1024 * 1024;
+
+/**
+ * One Git call on the workspace repository only: argv without a shell, the caller's location variables removed, no discovery above the workspace
+ * (`GIT_CEILING_DIRECTORIES`), no optional index refresh (`GIT_OPTIONAL_LOCKS=0`). `index` names the index copy for the calls that need one. A failed
+ * command is returned, never thrown: the caller judges `status`.
+ */
+function runGit(workspace, args, { index = null, stdout = 'pipe' } = {}) {
+  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_CEILING_DIRECTORIES: path.dirname(workspace) };
+  for (const name of GIT_LOCATION_VARS) delete env[name];
+  if (index) env.GIT_INDEX_FILE = index;
+  const run = spawnSync('git', ['-C', workspace, ...args], { env, shell: false, encoding: 'utf8', maxBuffer: GIT_MAX_BUFFER, stdio: ['ignore', stdout, 'pipe'] });
+  return { status: run.status, stdout: run.stdout ?? '', stderr: run.error ? `${run.stderr ?? ''}${run.error.message}` : run.stderr };
+}
+
+const gitFailure = (step, run) => ({ error: { step, status: run.status, stderr: run.stderr } });
+const lineOf = (text) => text.replace(/\n$/, '');
+
+/**
+ * The workspace's Git state: HEAD (null before the first commit), `status -z`, a `stash create` commit ('' without a tracked change, null without HEAD)
+ * and the tree of the whole work tree (untracked files included, ignored ones not). The stash and the tree use a COPY of the real index, because
+ * `stash create` rewrites a stat-stale index (git 2.43; the control in test WB1 re-checks it); the copy also keeps tracked files that an ignore pattern
+ * matches. Returns `{ error }` at the first failed step.
+ */
+function gitSnapshot(workspace, tmpIndex) {
+  try {
+    const head = runGit(workspace, ['rev-parse', '--verify', '-q', 'HEAD']);
+    if (head.status !== 0 && head.status !== 1) return gitFailure('rev-parse HEAD', head);
+    const status = runGit(workspace, ['status', '--porcelain=v1', '--untracked-files=all', '-z']);
+    if (status.status !== 0) return gitFailure('status', status);
+    const where = runGit(workspace, ['rev-parse', '--git-path', 'index']);
+    if (where.status !== 0) return gitFailure('rev-parse --git-path index', where);
+    const realIndex = path.resolve(workspace, lineOf(where.stdout));
+    if (fs.existsSync(realIndex)) {
+      try {
+        fs.copyFileSync(realIndex, tmpIndex);
+      } catch (error) {
+        return { error: { step: 'copy index', status: null, stderr: error.message } };
+      }
+    }
+    let stash = null;
+    if (head.status === 0) {
+      const created = runGit(workspace, ['stash', 'create'], { index: tmpIndex });
+      // exit 1 with no output at all: the copy was stat-stale and, once refreshed, held no tracked change (git 2.43, test WB1); exit 1 with a message fails
+      const unchanged = created.status === 1 && created.stdout === '' && created.stderr === '';
+      if (created.status !== 0 && !unchanged) return gitFailure('stash create', created);
+      stash = created.stdout.trim();
+    }
+    const added = runGit(workspace, ['add', '-A'], { index: tmpIndex });
+    if (added.status !== 0) return gitFailure('add -A', added);
+    const tree = runGit(workspace, ['write-tree'], { index: tmpIndex });
+    if (tree.status !== 0) return gitFailure('write-tree', tree);
+    return { utc: utc(), head: head.status === 0 ? head.stdout.trim() : null, status_z: status.stdout, stash, tree: tree.stdout.trim() };
+  } finally {
+    fs.rmSync(tmpIndex, { force: true });
+  }
+}
+
+/**
+ * A declared boundary needs the workspace to be the root of a Git work tree, and a job directory inside the workspace to be Git-ignored (the executor's own
+ * files would otherwise count as worker writes). Checked before the job directory is created (start) or an answer is frozen (resume).
+ */
+function checkBoundaryWorkspace(normalized, jobRoot) {
+  if (!normalized.boundary) return;
+  const workspace = normalized.workspace_real;
+  const top = runGit(workspace, ['rev-parse', '--show-toplevel']);
+  if (top.status !== 0) {
+    throw new InputError(`write_boundary needs the workspace to be the root of a Git work tree; git rev-parse --show-toplevel exited ${top.status}: ${top.stderr.trim()}`);
+  }
+  if (fs.realpathSync(lineOf(top.stdout)) !== workspace) {
+    throw new InputError(`write_boundary needs the workspace to be the root of a Git work tree; the work tree root is ${lineOf(top.stdout)}`);
+  }
+  let existing = jobRoot;
+  const rest = [];
+  while (!fs.existsSync(existing)) {
+    rest.unshift(path.basename(existing));
+    existing = path.dirname(existing);
+  }
+  const rel = path.relative(workspace, path.join(fs.realpathSync(existing), ...rest));
+  if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return;
+  if (rel === '') throw new InputError('with write_boundary the job directory cannot be the workspace itself');
+  const ignored = runGit(workspace, ['check-ignore', '-q', '--', rel]);
+  if (ignored.status === 1) {
+    throw new InputError(`with write_boundary a job directory inside the workspace must be a Git-ignored path, or lie outside the workspace: ${rel} is not ignored`);
+  }
+  if (ignored.status !== 0) throw new InputError(`git check-ignore of the job directory ${rel} exited ${ignored.status}: ${ignored.stderr.trim()}`);
+}
+
+/** Whether a process of the child's process group still exists (a zombie counts too): a member alive after the leader's exit could still write. */
+function groupAlive(pgid) {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    return error.code !== 'ESRCH';
+  }
+}
+
+/**
+ * After the attempt: the changed paths between the baseline tree and the new one, matched against the boundary by whole path segments, and HEAD.
+ * `diff-tree --no-renames` lists a move under its old and its new path, so moving a file away from an outside path is a violation. `boundary.json` is
+ * always written (with `process_group_alive`, evidence only: a member still running could write after this read), `boundary.diff` on a violation; nothing
+ * is reverted. Returns `boundary_violation`, `boundary_unverified` (the state could not be read) or null.
+ */
+function judgeBoundary(workspace, dir, declared, prefixes, before, processGroupAlive) {
+  const ids = (s) => ({ head: s.head, tree: s.tree, stash: s.stash });
+  const record = {
+    write_boundary: declared, before: ids(before), after: null, changed_paths: null, outside_paths: null, head_moved: null, violation: null,
+    process_group_alive: processGroupAlive,
+  };
+  const save = (result) => {
+    writeNew(path.join(dir, 'boundary.json'), JSON.stringify(record, null, 2) + '\n');
+    return result;
+  };
+  const after = gitSnapshot(workspace, path.join(dir, 'git-index.tmp'));
+  if (after.error) {
+    record.error = after.error;
+    return save('boundary_unverified');
+  }
+  writeNew(path.join(dir, 'git.after.json'), JSON.stringify(after, null, 2) + '\n');
+  record.after = ids(after);
+  const names = runGit(workspace, ['diff-tree', '-r', '--no-renames', '--name-only', '-z', before.tree, after.tree]);
+  if (names.status !== 0) {
+    record.error = gitFailure('diff-tree --name-only', names).error;
+    return save('boundary_unverified');
+  }
+  record.changed_paths = names.stdout.split('\0').filter(Boolean);
+  record.outside_paths = record.changed_paths.filter((p) => !prefixes.some((e) => p === e || p.startsWith(e + '/')));
+  record.head_moved = before.head !== after.head;
+  record.violation = record.outside_paths.length > 0 || record.head_moved;
+  if (!record.violation) return save(null);
+  const fd = fs.openSync(path.join(dir, 'boundary.diff'), 'wx', 0o600);
+  let patch;
+  try {
+    patch = runGit(workspace, ['diff-tree', '-r', '-p', '--binary', '--no-renames', before.tree, after.tree], { stdout: fd });
+  } finally {
+    fs.closeSync(fd);
+  }
+  // the violation is already established from the names; a failed patch only leaves its evidence incomplete
+  if (patch.status !== 0) record.diff_error = gitFailure('diff-tree -p', patch).error;
+  return save('boundary_violation');
+}
+
 // ---------------------------------------------------------------------------------------------------------------- one native attempt
 async function runAttempt(root, job, normalized, deps, signal) {
   const { request } = normalized;
+  const agy = request.provider.kind === 'agy';
   const n = job.attempts.length + 1;
   const dir = path.join(paths(root).attempts, 'attempt-' + String(n).padStart(4, '0'));
   fs.mkdirSync(dir);
   const resuming = Boolean(job.native_session_id);
+  const turn = job.pending_answer ?? null;
+  const prompt = turn ? answerTurnText(turn.answer) : resuming ? resumeTurnText(normalized.prompt_text) : normalized.prompt_text;
   const values = {
     model: request.profile.model, effort: request.profile.effort, effort_json: request.profile.effort === null ? null : JSON.stringify(request.profile.effort),
-    session_id: job.native_session_id, final_file: path.join(dir, 'final.txt'), max_turns: request.budget.max_turns, workspace: normalized.workspace_real,
+    session_id: job.native_session_id, final_file: path.join(dir, 'final.txt'), max_turns: request.budget.max_turns, workspace: normalized.workspace_real, prompt,
   };
   const argv = [request.provider.executable, ...fill(resuming ? request.provider.resume_argv : request.provider.start_argv, values)];
-  // an answer turn carries only the recorded verbatim answer; the frozen prompt is already in the native session
-  const turn = job.pending_answer ?? null;
-  const prompt = turn ? RESUME_REMINDER + answerBlock(turn.answer) : resuming ? RESUME_REMINDER + normalized.prompt_text : normalized.prompt_text;
   const row = { n, mode: resuming ? 'resume' : 'start', argv, cwd: normalized.workspace_real, state: 'starting', pid: null, exit_code: null, signal: null, native_active_ms: null, burst: job.bursts.length };
   job.attempts.push(row);
   job.state = 'working';
+  const baseline = normalized.boundary ? gitSnapshot(row.cwd, path.join(dir, 'git-index.tmp')) : null;
+  if (baseline?.error) {
+    // without a baseline the boundary could never be judged: nothing is launched
+    row.state = 'launch_failed';
+    row.error = 'boundary_baseline_failed';
+    writeNew(path.join(dir, 'exit.json'), JSON.stringify({ launch_error: 'boundary_baseline_failed', git: baseline.error, native_active_ms: null, ended_utc: utc() }, null, 2) + '\n');
+    job.state = 'launch_failed';
+    persist(root, job);
+    return 'launch_failed';
+  }
+  if (baseline) writeNew(path.join(dir, 'git.before.json'), JSON.stringify(baseline, null, 2) + '\n');
   // persisted BEFORE the child exists: a crash in this window is `unknown_launch_window`, never a blind replay
   writeNew(path.join(dir, 'launch.json'), JSON.stringify({ argv, cwd: row.cwd, started_utc: utc(), prompt_sha256: sha256(prompt), resumed_from_session: job.native_session_id, answer_file: turn ? turn.file : null }, null, 2) + '\n');
   if (turn) row.answer_turn = turn.n;
@@ -627,7 +934,7 @@ async function runAttempt(root, job, normalized, deps, signal) {
       writeNew(path.join(dir, 'process.json'), JSON.stringify({ pid: child.pid, start_ticks: startTicks(child.pid), spawned_utc: utc() }, null, 2) + '\n');
       persist(root, job);
       child.stdin.on('error', () => {});
-      child.stdin.end(prompt);
+      child.stdin.end(agy ? '' : prompt);
     });
     let interrupted = null;
     const killGroup = (sig) => { try { process.kill(-child.pid, sig); } catch { /* gone */ } };
@@ -665,16 +972,21 @@ async function runAttempt(root, job, normalized, deps, signal) {
   row.state = 'exited';
   persist(root, job);
 
+  const boundary = baseline ? judgeBoundary(row.cwd, dir, request.write_boundary, normalized.boundary, baseline, groupAlive(child.pid)) : null;
   const text = fs.readFileSync(path.join(dir, 'stdout.log'), 'utf8');
-  const observe = request.provider.kind === 'codex' ? observeCodex : observeClaude;
-  const seen = observe(text, outcome.code, job.native_session_id);
+  const seen = agy
+    ? observeAgy(text, fs.readFileSync(path.join(dir, 'stderr.log'), 'utf8'), outcome.code, job.native_session_id)
+    : (request.provider.kind === 'codex' ? observeCodex : observeClaude)(text, outcome.code, job.native_session_id);
   const expectedModels = request.profile.expected_primary_models;
   const verdict = judgeModel(seen.primary, expectedModels);
   let result = seen.outcome;
   if (verdict === 'MISMATCH' && ['native_success', 'capacity', 'budget_exhausted'].includes(result)) result = 'identity_mismatch';
   if (outcome.interrupted) result = outcome.interrupted;
   else if (outcome.sig || outcome.code === null) result = 'process_signal';
-  // a returned run may end by asking a person; the final text is the worker's (Claude result / Codex -o file), never stderr or tool payloads
+  // a boundary result outranks every other one: a session that wrote outside, or whose after-state could not be read, is never retried, resumed from a
+  // checkpoint or asked to continue
+  if (boundary) result = boundary;
+  // a returned run may end by asking a person; the final text is the worker's (Claude result / agy response / Codex -o file), never stderr or tool payloads
   let finalText = seen.final_text ?? null;
   if (request.provider.kind === 'codex' && fs.existsSync(values.final_file)) finalText = fs.readFileSync(values.final_file, 'utf8');
   const asked = result === 'native_success' ? parseQuestion(finalText) : null;
@@ -683,7 +995,7 @@ async function runAttempt(root, job, normalized, deps, signal) {
     result = 'input_required';
     job.pending_question = { ...asked.question, attempt: n, asked_utc: utc() };
   }
-  // Claude reports denials; Codex events do not, so its count stays UNREPORTED (null), never a measured 0
+  // Claude and agy report denials; Codex events do not, so its count stays UNREPORTED (null), never a measured 0
   const denials = Array.isArray(seen.denials) ? seen.denials : [];
   if (Array.isArray(seen.denials)) job.denials = (job.denials ?? 0) + denials.length;
   else job.denials ??= null;
@@ -704,6 +1016,7 @@ async function runAttempt(root, job, normalized, deps, signal) {
     permission_denials: Array.isArray(seen.denials) ? denials : 'UNREPORTED', question: asked ?? null, result_state: result,
     model_provenance: { requested_model: request.profile.model, expected_primary_models: expectedModels, primary_models: seen.primary, child_models: seen.child_models, usage_models: seen.usage_models, verdict, note: 'primary = authoritative main-session fields only; usage/child models are never promoted; the request is never copied into observed' },
     usage_raw: seen.usage ?? null,
+    ...(agy ? seen.extra : {}),
   }, null, 2) + '\n');
   row.state = result;
   job.state = result === 'native_success' ? 'returned' : result;
@@ -812,6 +1125,7 @@ export async function startJob(jobDir, requestFile, deps = defaultDeps(), signal
   const normalized = validateRequest(JSON.parse(requestText));
   const root = path.resolve(jobDir);
   const p = paths(root);
+  checkBoundaryWorkspace(normalized, root);
   try {
     fs.mkdirSync(root);
   } catch (error) {
@@ -830,7 +1144,7 @@ export async function startJob(jobDir, requestFile, deps = defaultDeps(), signal
       request_sha256: sha256(canonical(normalized.request)), prompt_sha256: normalized.prompt_sha256, workspace_real: normalized.workspace_real,
       requested: { model: normalized.request.profile.model, effort: normalized.request.profile.effort, expected_primary_models: normalized.request.profile.expected_primary_models, main_profile_id: normalized.request.profile.main_profile_id, sub_profile_id: normalized.request.profile.sub_profile_id, cli: normalized.request.profile.cli },
       observed: { models: [], usage_models: [], child_models: [], model_check: normalized.request.profile.expected_primary_models === null ? 'NO_EXPECTATION' : 'UNVERIFIED', effort: null }, native_session_id: null, attempts: [], bursts: [],
-      denials: normalized.request.provider.kind === 'claude' ? 0 : null, turns: [],
+      denials: ['claude', 'agy'].includes(normalized.request.provider.kind) ? 0 : null, turns: [],
     };
     persist(root, job);
     const code = await execute(root, job, normalized, deps, signal);
@@ -899,6 +1213,7 @@ export async function resumeJob(jobDir, requestFile, deps = defaultDeps(), signa
     if (normalized.workspace_real !== job.workspace_real) changed.push('workspace');
     if (canonical(normalized.request) !== canonical(validateRequest(readJson(p.request)).request)) changed.push('frozen_request');
     if (changed.length) return { code: 2, state: 'changed_input', changed, reason: 'resume requires the identical frozen request, prompt, workspace, profile and permission templates' };
+    checkBoundaryWorkspace(normalized, root);
     if (fs.existsSync(p.receipt)) return { code: 3, state: job.state, reason: 'the job has a terminal receipt; it is not overwritten or replayed', receipt: p.receipt };
     const live = liveState(root, job);
     if (['unknown_launch_window', 'inflight', 'unknown_exit'].includes(live)) {
@@ -913,6 +1228,8 @@ export async function resumeJob(jobDir, requestFile, deps = defaultDeps(), signa
       let raw;
       try { raw = readJson(answerFile); } catch { throw new InputError('the answer file is not readable JSON'); }
       const answer = validateAnswer(raw, job.pending_question);
+      // refused before it is frozen, so the job stays input_required and a shorter answer can still be sent
+      boundArgvPrompt(normalized.request.provider.kind, answerTurnText(answer), 'the answer turn (reminder, question and answer)');
       const n = job.turns.length + 1;
       const dir = path.join(root, 'turns', String(n).padStart(4, '0'));
       fs.mkdirSync(dir, { recursive: true });
