@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="680" viewBox="0 0 1200 680" role="img" aria-labelledby="ow-title ow-desc" font-family="Pretendard, sans-serif" fill="#141413">
+  <title id="ow-title">3×3 이너 하네스 애그노스틱 오케스트레이터–워커 패턴</title>
+  <desc id="ow-desc">Claude Code, Codex CLI, Antigravity CLI 3종 이너 하네스가 오케스트레이터와 워커로 서로 독립적으로 결합한다. 지휘 프로젝트에 설치된 worker-agent-control v2.0.0이 연결 확인과 본작업 실행을 중계하고 원시 근거와 receipt를 회수한다.</desc>
+  <defs>
+    <marker id="ow-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 Z" fill="#1B365D"/>
+    </marker>
+    <marker id="ow-arrow-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 Z" fill="#8b4513"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1200" height="680" fill="#f5f4ed"/>
+
+  <!-- Header -->
+  <text x="32" y="52" font-size="28" font-weight="700" fill="#1B365D">3×3 이너 하네스 애그노스틱 오케스트레이터–워커 패턴</text>
+  <text x="32" y="84" font-size="18" fill="#504e49">지휘자 하네스(3종)와 대상 워커 CLI(3종)는 서로 독립이며, 같은 종류를 포함한 9개 전 조합을 지원합니다</text>
+
+  <!-- Boundary Frames -->
+  <rect x="32" y="110" width="356" height="390" rx="8" fill="#EEF2F7" stroke="#1B365D" stroke-width="2"/>
+  <text x="50" y="144" font-size="20" font-weight="700" fill="#1B365D">지휘 프로젝트 (오케스트레이터)</text>
+  <text x="50" y="168" font-size="16" fill="#504e49">이 스킬을 설치한 작업 공간</text>
+
+  <rect x="804" y="110" width="364" height="390" rx="8" fill="#EEF2F7" stroke="#1B365D" stroke-width="2"/>
+  <text x="822" y="144" font-size="20" font-weight="700" fill="#1B365D">대상 워커 프로젝트 (실제 Git 루트)</text>
+  <text x="822" y="168" font-size="16" fill="#504e49">기존 지침 · 도구 · 인증 환경 유지</text>
+
+  <!-- Edges -->
+  <polyline data-edge="e-o1-ctl" data-from="orch-claude" data-to="control" points="370,224 406,224 406,260 444,260" fill="none" stroke="#1B365D" stroke-width="2.5" marker-end="url(#ow-arrow)"/>
+  <line data-edge="e-o2-ctl" data-from="orch-codex" data-to="control" x1="370" y1="324" x2="444" y2="324" stroke="#1B365D" stroke-width="2.5" marker-end="url(#ow-arrow)"/>
+  <polyline data-edge="e-o3-ctl" data-from="orch-agy" data-to="control" points="370,424 406,424 406,388 444,388" fill="none" stroke="#1B365D" stroke-width="2.5" marker-end="url(#ow-arrow)"/>
+
+  <polyline data-edge="e-ctl-w1" data-from="control" data-to="wrk-claude" points="748,260 784,260 784,224 822,224" fill="none" stroke="#1B365D" stroke-width="2.5" marker-end="url(#ow-arrow)"/>
+  <line data-edge="e-ctl-w2" data-from="control" data-to="wrk-codex" x1="748" y1="324" x2="822" y2="324" stroke="#1B365D" stroke-width="2.5" marker-end="url(#ow-arrow)"/>
+  <polyline data-edge="e-ctl-w3" data-from="control" data-to="wrk-agy" points="748,388 784,388 784,424 822,424" fill="none" stroke="#1B365D" stroke-width="2.5" marker-end="url(#ow-arrow)"/>
+
+  <polyline data-edge="e-w3-ev" data-from="wrk-agy" data-to="evidence" points="986,464 986,556 768,556" fill="none" stroke="#8b4513" stroke-width="2.5" stroke-dasharray="7 5" marker-end="url(#ow-arrow-accent)"/>
+  <polyline data-edge="e-ev-o3" data-from="evidence" data-to="orch-agy" points="424,556 210,556 210,464" fill="none" stroke="#8b4513" stroke-width="2.5" stroke-dasharray="7 5" marker-end="url(#ow-arrow-accent)"/>
+
+  <!-- Left Nodes: 3 Orchestrators -->
+  <rect data-node="orch-claude" x="50" y="186" width="320" height="76" rx="6" fill="#faf9f5" stroke="#1B365D" stroke-width="2"/>
+  <text x="68" y="218" font-size="19" font-weight="700" fill="#141413">Claude Code</text>
+  <text x="68" y="244" font-size="16" fill="#504e49">.claude/skills/ · /worker-agent-control</text>
+
+  <rect data-node="orch-codex" x="50" y="286" width="320" height="76" rx="6" fill="#faf9f5" stroke="#1B365D" stroke-width="2"/>
+  <text x="68" y="318" font-size="19" font-weight="700" fill="#141413">Codex CLI</text>
+  <text x="68" y="344" font-size="16" fill="#504e49">.agents/skills/ · $worker-agent-control</text>
+
+  <rect data-node="orch-agy" x="50" y="386" width="320" height="76" rx="6" fill="#faf9f5" stroke="#1B365D" stroke-width="2"/>
+  <text x="68" y="418" font-size="19" font-weight="700" fill="#141413">Antigravity CLI (agy)</text>
+  <text x="68" y="444" font-size="16" fill="#504e49">.agents/skills/ · /worker-agent-control</text>
+
+  <!-- Center Node: Control Plane -->
+  <rect data-node="control" x="444" y="196" width="304" height="256" rx="8" fill="#faf9f5" stroke="#1B365D" stroke-width="3"/>
+  <rect x="444" y="196" width="304" height="44" rx="8" fill="#1B365D"/>
+  <text x="596" y="225" text-anchor="middle" font-size="19" font-weight="700" fill="#faf9f5">worker-agent-control v2.0</text>
+  <text x="596" y="268" text-anchor="middle" font-size="17" font-weight="700" fill="#1B365D">scripts/cli.ts (Node 24+ TS)</text>
+  <text x="464" y="302" font-size="16" fill="#141413">• discover + --task-summary 합승</text>
+  <text x="464" y="330" font-size="16" fill="#141413">• budget (S/L0~L4) · 어댑터 분기</text>
+  <text x="464" y="358" font-size="16" fill="#141413">• run / resume (--budget-override)</text>
+  <text x="464" y="386" font-size="16" fill="#141413">• write_boundary 사후 Git 대조</text>
+  <text x="464" y="424" font-size="16" font-weight="700" fill="#8b4513">조용한 CLI 대체 금지 · 프로필 고정</text>
+
+  <!-- Right Nodes: 3 Workers -->
+  <rect data-node="wrk-claude" x="822" y="186" width="328" height="76" rx="6" fill="#faf9f5" stroke="#1B365D" stroke-width="2"/>
+  <text x="840" y="218" font-size="19" font-weight="700" fill="#141413">Claude Code 워커 (기본)</text>
+  <text x="840" y="244" font-size="16" fill="#504e49">claude -p · --max-turns · --resume</text>
+
+  <rect data-node="wrk-codex" x="822" y="286" width="328" height="76" rx="6" fill="#faf9f5" stroke="#1B365D" stroke-width="2"/>
+  <text x="840" y="318" font-size="19" font-weight="700" fill="#141413">Codex CLI 워커 (명시)</text>
+  <text x="840" y="344" font-size="16" fill="#504e49">codex exec · exec resume · capacity</text>
+
+  <rect data-node="wrk-agy" x="822" y="386" width="328" height="76" rx="6" fill="#faf9f5" stroke="#1B365D" stroke-width="2"/>
+  <text x="840" y="418" font-size="19" font-weight="700" fill="#141413">Antigravity CLI 워커 (명시)</text>
+  <text x="840" y="444" font-size="16" fill="#504e49">agy -p · --print-timeout · --conversation</text>
+
+  <!-- Bottom Evidence Return Node -->
+  <rect data-node="evidence" x="424" y="516" width="344" height="80" rx="8" fill="#f0e0d8" stroke="#8b4513" stroke-width="2.5"/>
+  <text x="596" y="548" text-anchor="middle" font-size="18" font-weight="700" fill="#8b4513">원시 근거 회수 및 독립 대조</text>
+  <text x="596" y="576" text-anchor="middle" font-size="16" fill="#141413">receipt · job · native · boundary · 질문 JSON</text>
+
+  <!-- Edge Labels with Masks -->
+  <rect data-label-for="e-w3-ev" x="798" y="538" width="160" height="34" rx="4" fill="#f5f4ed"/>
+  <text x="878" y="561" text-anchor="middle" font-size="16" font-weight="700" fill="#8b4513">로그 · 산출물 회수</text>
+
+  <rect data-label-for="e-ev-o3" x="234" y="538" width="166" height="34" rx="4" fill="#f5f4ed"/>
+  <text x="317" y="561" text-anchor="middle" font-size="16" font-weight="700" fill="#8b4513">지휘자 검증 · 재개</text>
+
+  <!-- Footer -->
+  <text x="600" y="646" text-anchor="middle" font-size="19" font-weight="700" fill="#1B365D">등록 ≠ 연결 성공(discovery) ≠ 본작업 완료(exit 0) ≠ 최종 수용</text>
+</svg>

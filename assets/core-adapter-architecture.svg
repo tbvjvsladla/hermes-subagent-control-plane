@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" role="img" aria-labelledby="ca-title ca-desc" font-family="Pretendard, sans-serif" fill="#141413">
+  <title id="ca-title">v2.0.0 공통 추상화 계층과 3종 이너 하네스 어댑터 패턴</title>
+  <desc id="ca-desc">통합 TypeScript CLI 아래 하네스 중립 공통 추상화 계층(grades, guardrail, config, discover, executor, git_boundary)이 위치하고, ProviderAdapter 레지스트리를 통해 Claude, Codex, Antigravity CLI 어댑터가 연결된다.</desc>
+  <defs>
+    <marker id="ca-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 Z" fill="#1B365D"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1200" height="760" fill="#f5f4ed"/>
+
+  <!-- Header -->
+  <text x="40" y="50" font-size="28" font-weight="700" fill="#1B365D">v2.0.0 공통 추상화 계층과 3종 이너 하네스 어댑터 패턴</text>
+  <text x="40" y="80" font-size="18" fill="#504e49">Node 24+ Zero-Deps TypeScript · 하네스별 차이(턴·타임아웃·capacity·거부)는 어댑터에 격리합니다</text>
+
+  <!-- Core Container Frame (visual grouping only) -->
+  <rect x="40" y="214" width="1120" height="240" rx="8" fill="#EEF2F7" stroke="#1B365D" stroke-width="2"/>
+  <text x="60" y="244" font-size="19" font-weight="700" fill="#1B365D">공통 추상화 계층 (scripts/src/core/)</text>
+  <text x="1140" y="244" text-anchor="end" font-size="16" fill="#504e49">하네스 중립 정책 · 실행 엔진</text>
+
+  <!-- Edges -->
+  <line data-edge="e-cli-core" data-from="cli-entry" data-to="core-discover" x1="600" y1="172" x2="600" y2="264" stroke="#1B365D" stroke-width="2.5" marker-end="url(#ca-arrow)"/>
+  <line data-edge="e-core-reg" data-from="core-executor" data-to="adapter-reg" x1="600" y1="438" x2="600" y2="482" stroke="#1B365D" stroke-width="2.5" marker-end="url(#ca-arrow)"/>
+
+  <polyline data-edge="e-reg-cl" data-from="adapter-reg" data-to="adp-claude" points="360,544 360,564 210,564 210,584" fill="none" stroke="#1B365D" stroke-width="2.5" marker-end="url(#ca-arrow)"/>
+  <line data-edge="e-reg-cx" data-from="adapter-reg" data-to="adp-codex" x1="600" y1="544" x2="600" y2="584" stroke="#1B365D" stroke-width="2.5" marker-end="url(#ca-arrow)"/>
+  <polyline data-edge="e-reg-ag" data-from="adapter-reg" data-to="adp-agy" points="840,544 840,564 990,564 990,584" fill="none" stroke="#1B365D" stroke-width="2.5" marker-end="url(#ca-arrow)"/>
+
+  <!-- Top Node: Unified CLI -->
+  <rect data-node="cli-entry" x="140" y="102" width="920" height="70" rx="8" fill="#1B365D"/>
+  <text x="600" y="133" text-anchor="middle" font-size="20" font-weight="700" fill="#faf9f5">통합 CLI 진입점 · scripts/cli.ts (하위 호환: discover.py · run_codex.py · task_executor.mjs)</text>
+  <text x="600" y="159" text-anchor="middle" font-size="16" fill="#E4ECF5">adapters  |  budget  |  discover  |  run  |  resume  |  status  |  receipt</text>
+
+  <!-- Core Row 1 (3 modules) -->
+  <rect data-node="core-grades" x="60" y="264" width="340" height="76" rx="6" fill="#faf9f5" stroke="#1B365D" stroke-width="2"/>
+  <text x="78" y="294" font-size="18" font-weight="700" fill="#1B365D">grades.ts · 난이도 × 예산표</text>
+  <text x="78" y="320" font-size="16" fill="#141413">S/L0~L4 배분 · 1.5× 상향 · 하한 강제</text>
+
+  <rect data-node="core-discover" x="430" y="264" width="340" height="76" rx="6" fill="#faf9f5" stroke="#1B365D" stroke-width="2"/>
+  <text x="448" y="294" font-size="18" font-weight="700" fill="#1B365D">discover.ts · 연결 확인 · 합승</text>
+  <text x="448" y="320" font-size="16" fill="#141413">읽기 전용 + --task-summary grade</text>
+
+  <rect data-node="core-config" x="800" y="264" width="340" height="76" rx="6" fill="#faf9f5" stroke="#1B365D" stroke-width="2"/>
+  <text x="818" y="294" font-size="18" font-weight="700" fill="#1B365D">config.ts · 프로필 라우팅</text>
+  <text x="818" y="320" font-size="16" fill="#141413">단일 · 다중 워커 검증 · 덮어쓰기 거절</text>
+
+  <!-- Core Row 2 (3 modules) -->
+  <rect data-node="core-guardrail" x="60" y="362" width="340" height="76" rx="6" fill="#f0e0d8" stroke="#8b4513" stroke-width="2"/>
+  <text x="78" y="392" font-size="18" font-weight="700" fill="#8b4513">guardrail.ts · 비차단 가드레일</text>
+  <text x="78" y="418" font-size="16" fill="#141413">재호출 비차단 · soft limit 추가 지침</text>
+
+  <rect data-node="core-executor" x="430" y="362" width="340" height="76" rx="6" fill="#faf9f5" stroke="#1B365D" stroke-width="2"/>
+  <text x="448" y="392" font-size="18" font-weight="700" fill="#1B365D">executor.ts · 실행 · 재개 엔진</text>
+  <text x="448" y="418" font-size="16" fill="#141413">--budget-override 감사 · 질문 중계</text>
+
+  <rect data-node="core-boundary" x="800" y="362" width="340" height="76" rx="6" fill="#faf9f5" stroke="#1B365D" stroke-width="2"/>
+  <text x="818" y="392" font-size="18" font-weight="700" fill="#1B365D">git_boundary.ts · 쓰기 경계</text>
+  <text x="818" y="418" font-size="16" fill="#141413">사후 Git 트리 diff · 위반 최우선 FAIL</text>
+
+  <!-- Adapter Interface / Registry -->
+  <rect data-node="adapter-reg" x="140" y="482" width="920" height="62" rx="6" fill="#E4ECF5" stroke="#1B365D" stroke-width="2.5"/>
+  <text x="600" y="509" text-anchor="middle" font-size="18" font-weight="700" fill="#1B365D">ProviderAdapter + ProviderCapabilities · scripts/src/adapters/registry.ts</text>
+  <text x="600" y="533" text-anchor="middle" font-size="16" fill="#3d3d3a">새 하네스 추가 시 Core 수정 0줄 · 미지원 knob은 unsupportedKnobs로 정직하게 보고</text>
+
+  <!-- Bottom Row: 3 Provider Adapters -->
+  <rect data-node="adp-claude" x="40" y="584" width="340" height="148" rx="8" fill="#faf9f5" stroke="#1B365D" stroke-width="2.5"/>
+  <text x="60" y="616" font-size="19" font-weight="700" fill="#1B365D">claude.ts · ClaudeAdapter</text>
+  <text x="60" y="644" font-size="16" fill="#141413">• 예산: --max-turns (권장 하한 ≥6)</text>
+  <text x="60" y="668" font-size="16" fill="#141413">• 재개: --resume &lt;session_id&gt;</text>
+  <text x="60" y="692" font-size="16" fill="#141413">• 전달: stdin · 거부: permission_denials</text>
+  <text x="60" y="716" font-size="16" fill="#504e49">• capacity 자동 재시도: 미지원 (추정 금지)</text>
+
+  <rect data-node="adp-codex" x="430" y="584" width="340" height="148" rx="8" fill="#faf9f5" stroke="#1B365D" stroke-width="2.5"/>
+  <text x="450" y="616" font-size="19" font-weight="700" fill="#1B365D">codex.ts · CodexAdapter</text>
+  <text x="450" y="644" font-size="16" fill="#141413">• 예산: wall-clock timeout (≥120s)</text>
+  <text x="450" y="668" font-size="16" fill="#141413">• 재개: exec resume &lt;thread_id&gt;</text>
+  <text x="450" y="692" font-size="16" fill="#141413">• 전달: stdin · 거부: UNREPORTED</text>
+  <text x="450" y="716" font-size="16" font-weight="700" fill="#1B365D">• capacity 자동 재시도: 지원 (정확한 2문구)</text>
+
+  <rect data-node="adp-agy" x="820" y="584" width="340" height="148" rx="8" fill="#faf9f5" stroke="#1B365D" stroke-width="2.5"/>
+  <text x="840" y="616" font-size="19" font-weight="700" fill="#1B365D">agy.ts · AgyAdapter</text>
+  <text x="840" y="644" font-size="16" fill="#141413">• 예산: --print-timeout (콜드스타트 ≥60s)</text>
+  <text x="840" y="668" font-size="16" fill="#141413">• 재개: --conversation &lt;uuid&gt;</text>
+  <text x="840" y="692" font-size="16" fill="#141413">• 전달: argv (≤100KB) · --settings deny</text>
+  <text x="840" y="716" font-size="16" fill="#504e49">• capacity 자동 재시도: 미지원 (추정 금지)</text>
+</svg>

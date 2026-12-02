@@ -1,58 +1,79 @@
 # worker-agent-control
 
-> **Claude Code·Codex CLI·Antigravity CLI(`agy`) 지휘자가, 다른 프로젝트에서 이미 운영 중인 Claude Code·Codex CLI·Antigravity CLI 워커를 실제로 호출하고 결과까지 대조하는 하네스 중립 제어 스킬입니다.**
+> **Claude Code · Codex CLI · Antigravity CLI(`agy`) 3종 이너 하네스가 오케스트레이터와 워커로 서로 독립적으로 결합해, 실제 CLI 호출·난이도 예산 배분·체크포인트 재호출·결과 대조를 수행하는 하네스 중립 제어 스킬입니다.**
 >
-> 배포 버전 **2.0.0** · Linux/WSL · Node 24+ (zero-deps TypeScript) + Python 3.10+ 하위 호환 · Claude Code·Codex CLI·Antigravity CLI 프로젝트 로컬 스킬
+> 배포 버전 **2.0.0** · Linux/WSL · Node 24+ (zero-deps TypeScript) + Python 3.10+ 하위 호환 · Claude Code · Codex CLI · Antigravity CLI 프로젝트 로컬 스킬
 
-## 이 저장소의 세 브랜치
+## 3×3 이너 하네스 애그노스틱 오케스트레이터–워커 패턴
+
+이 브랜치(`worker-agent-control`)는 Hermes가 필요 없습니다. 스킬을 설치한 지휘 프로젝트의 현재 이너 하네스(**Claude Code**, **Codex CLI**, **Antigravity CLI**)가 오케스트레이터가 되고, 연결된 대상 프로젝트의 기존 CLI(**Claude Code** 기본, 명시 시 **Codex CLI** 또는 **Antigravity CLI**)를 워커로 호출합니다. 지휘자와 워커는 서로 독립이며 같은 종류여도 됩니다(3×3 = 9개 전 조합 지원).
+
+![3×3 이너 하네스 애그노스틱 오케스트레이터–워커 패턴: Claude Code, Codex CLI, Antigravity CLI가 지휘자이자 워커로 독립 결합하며 worker-agent-control v2.0.0이 호출과 원시 근거 회수를 중계합니다.](assets/orchestrator-worker-matrix.svg)
+
+### 이 저장소의 세 브랜치
 
 | 브랜치 | 지휘자 | 워커 | 내용 |
 |---|---|---|---|
-| `claude-code-control` | Hermes | Claude Code | 원본 v4.3.0. `claude -p` 호출과 검증 |
-| `codex-cli-control` | Hermes | Codex CLI | 원본 v4.3.0. `codex exec` 호출과 검증 |
-| `worker-agent-control` (이 브랜치) | **Claude Code, Codex CLI 또는 Antigravity CLI(`agy`)** | Claude Code(기본), Codex CLI 또는 Antigravity CLI(명시 선택) | 위 두 브랜치를 하나의 하네스 중립 스킬로 통합·개정한 **2.0.0** (3×3 오케스트레이터–워커, TS 공통 추상화 + 3종 어댑터) |
+| `worker-agent-control` (이 브랜치) | **Claude Code · Codex CLI · Antigravity CLI(`agy`)** | Claude Code(기본), Codex CLI 또는 Antigravity CLI(명시 선택) | 3×3 하네스 중립 통합 **v2.0.0** (TS 공통 추상화 계층 + 3종 어댑터 + 비차단 소프트 가드레일) |
+| `claude-code-control` | Hermes | Claude Code | 레거시 원본 v4.3.0. `claude -p` 호출과 검증 |
+| `codex-cli-control` | Hermes | Codex CLI | 레거시 원본 v4.3.0. `codex exec` 호출과 검증 |
 
-이 브랜치는 Hermes가 필요 없습니다. 스킬을 읽는 현재 이너 하네스(Claude Code, Codex CLI 또는 Antigravity CLI)가 지휘자이고, 워커 CLI는 지휘자와 독립입니다. 같은 종류여도 됩니다. 원본과의 차이와 계보는 [references/adaptation.md](references/adaptation.md)에 있습니다.
+원본과의 차이와 계보는 [references/adaptation.md](references/adaptation.md)에 있습니다.
 
-## 아키텍처 (v2.0.0: 공통 추상화 계층 + 3종 어댑터 패턴)
+---
 
-`scripts/cli.ts`는 Node 24+ 네이티브 TypeScript(외부 의존성 0, 빌드 단계 없음)로 동작하며, 하네스 중립 정책 코어와 3종 이너 하네스 어댑터를 분리합니다.
+## v2.0.0 공통 추상화 계층과 3종 이너 하네스 어댑터 패턴
 
-- **공통 코어 (`scripts/src/core/`)**:
-  - `grades.ts`: 난이도 등급(`S`, `L0`~`L4`) → Provider별 초기 예산표(`allocateBudget`) 및 예산 소진·타임아웃 시 `1.5×` 상향 계산(`scaleBudgetForReinvocation`, `scope ⊥ budget` 축소 금지, 권장 하한: Claude `>=6 turns`, AGY `>=60s`, Codex `>=120s`).
-  - `guardrail.ts`: **비차단 소프트 가드레일(`continuation_guidance`)**. 재호출은 정상 운용으로 보고 횟수·예산 조정 때문에 거부하지 않으며, 모든 체크포인트와 `soft_resume_limit`(기본 5회) 도달·초과 시 무한 호출 점검용 추가 지침과 권장 상향 예산을 회신합니다.
-  - `discover.ts`: 읽기 전용 연결 확인 + 선택적 `--task-summary` 난이도 합승 핸드셰이크(`grade_recommended`·`planned_steps`·`needs_hitl`·`rationale` → `recommended_budget` 자동 계산, 추가 왕복 0회).
-  - `executor.ts`: 작업 기동(`run`)·재개(`resume`)·조회(`status`)·영수증(`receipt`). `resume --budget-override`로 예산 조정을 허용하고 `budget_adjustments[]`에 불변 감사 기록을 남깁니다. 세션 관측 후 시간 초과는 재개 가능한 `timeout_checkpoint`(exit 75)로 보존합니다.
-  - `git_boundary.ts`: provider 중립 사후 Git `write_boundary` 대조(`boundary.json`, `boundary.diff`, HEAD 이동·외부 경로 위반 시 `boundary_violation`).
-- **3종 이너 하네스 어댑터 (`scripts/src/adapters/`)**:
-  - `claude.ts`: `claude -p`, `--max-turns`, `--resume`, JSON/stream-json 파싱, `permission_denials`.
-  - `codex.ts`: `codex exec --json`, `exec resume`, 정확한 구조화 capacity 2종만 backoff 자동 재시도, 거부 미보고(`UNREPORTED`).
-  - `agy.ts`: `agy -p`, `--conversation`, `--print-timeout`, `--settings` 세션 deny, `init.model` 관측, 미관측 capacity 추정 금지.
-  - `registry.ts`: 단일 어댑터 레지스트리(새 하네스 추가 시 코어 수정 0줄).
-- **하위 호환 스크립트 유지**: 기존 `scripts/discover.py`, `scripts/run_codex.py`, `scripts/task_executor.mjs` 및 회귀 테스트 113건을 그대로 보존합니다.
+`scripts/cli.ts`는 **Node 24+ 네이티브 TypeScript(외부 런타임 의존성 0, 빌드 단계 없음)**로 실행됩니다. 하네스 중립 정책·상태 머신을 공통 추상화 계층(`scripts/src/core/`)에 두고, CLI별 플래그·스트림 형식·예산 단위·권한 거부 보고의 차이는 3종 어댑터(`scripts/src/adapters/{claude,codex,agy}.ts`)에 격리합니다.
 
-## 주요 기능 요약
+![v2.0.0 공통 추상화 계층과 3종 이너 하네스 어댑터 패턴: 통합 CLI 아래 core 정책 엔진 6개 모듈이 위치하고 ProviderAdapter 레지스트리를 통해 Claude, Codex, AGY 어댑터가 연결됩니다.](assets/core-adapter-architecture.svg)
 
-- **연결 확인 + 난이도 합승(discovery)**: `node <skill-dir>/scripts/cli.ts discover`(또는 하위 호환 `scripts/discover.py`)가 워커 루트에서 실제 CLI를 읽기 전용으로 1회 실행하고 Git 전후 비교로 `receipt.json`을 남깁니다. `--task-summary`를 주면 `grade_recommended`와 `recommended_budget`을 함께 반환합니다.
-- **여러 워커 프로필**: 설정의 `workers` 객체에 이름별 workspace·provider·진입 지침을 두고 `--worker <이름>`으로 명시 선택합니다. 첫 워커를 자동 선택하지 않으며 프로필과 다른 `--provider`·`--workspace`는 실행 전에 거부합니다.
-- **본작업 위임·재개·예산 증액**: [실행·검증 계약](references/execution.md)과 [중립 작업 실행기](references/task-executor.md)에 따라 `claude -p`, `codex exec`, `agy -p`를 호출합니다. 재개는 확인한 native 세션 ID로 하며(`--resume`, `exec resume`, `--conversation`), `cli.ts resume --budget-override`로 예산 증액 재호출과 감사 기록이 가능합니다.
-- **워커 질문 중계**: 사람의 결정이 필요하면 워커가 마지막 줄에 질문 JSON을 남기고 멈춥니다(`input_required`, exit 75). 지휘자는 질문 원문을 사용자에게 보이고, 답을 불변 파일로 고정한 뒤 같은 native 세션으로 전합니다(`--answer`).
-- **선택적 쓰기 경계**: `write_boundary`(provider 중립 사후 Git 대조)와 별도로 Claude Code 코드 작성 워커용 per-call 훅(`builder_write_guard.py`)을 제공합니다. [builder-write-boundary.md](references/builder-write-boundary.md)
+### 공통 기능 레이어 (`scripts/src/core/`)의 책임
+
+| 모듈 | 역할 | 핵심 계약 |
+|---|---|---|
+| `grades.ts` | **난이도 × 예산표 엔진** | `S/L0~L4` 등급별 제어 패턴(`handshake`, `bounded`, `background_watch`, `relay_hitl`)과 Provider별 초기 예산을 배분하고, 소진·타임아웃 시 `1.5×` 상향 권고(`scope ⊥ budget`, 축소 금지). 권장 하한: Claude `>=6 turns`, AGY `>=60s`(콜드 스타트 실측 반영), Codex `>=120s`. |
+| `guardrail.ts` | **비차단 소프트 가드레일** | 재호출을 정상 운용으로 보고 횟수·예산 조정 때문에 거부하지 않습니다. 모든 체크포인트와 `soft_resume_limit`(기본 5회) 도달·초과 시 `continuation_guidance`에 무한 호출 점검 지침과 상향 예산을 회신합니다. |
+| `config.ts` | **단일·다중 워커 프로필 라우팅** | `workers` 프로필의 workspace·provider·진입 지침을 검증하고, 미등록 이름·프로필 덮어쓰기를 실행 전에 차단합니다. |
+| `discover.ts` | **읽기 전용 연결 확인 + 난이도 합승** | 워커 루트에서 실제 CLI를 읽기 전용으로 1회 호출하고 Git 전후 비교로 `receipt.json`을 남깁니다. `--task-summary`를 주면 추가 왕복 없이 `grade_recommended`와 `recommended_budget`을 합승 반환합니다. |
+| `executor.ts` | **작업 실행 · 재개 · 질문 중계** | `run`/`resume`/`status`/`receipt`를 수행하며, `resume --budget-override` 예산 조정과 불변 감사 로그(`budget_adjustments[]`), 세션 보존 `timeout_checkpoint`(exit 75), 원자적 질문 답 고정(`--answer`)을 제공합니다. |
+| `git_boundary.ts` | **provider 중립 쓰기 경계 대조** | 선택 키 `write_boundary` 지정 시 attempt 전후 Git 트리를 대조해 경계 밖 쓰기·HEAD 이동을 최우선 실패(`boundary_violation`, `boundary.diff` 기록)로 판정합니다. |
+
+### 3종 이너 하네스 어댑터 (`scripts/src/adapters/`)
+
+| 어댑터 | 예산 knob (권장 하한) | 동일 세션 재개 | 프롬프트 전달 | 권한 거부 보고 | Capacity 자동 재시도 |
+|---|---|---|---|---|---|
+| `claude.ts` (`ClaudeAdapter`) | `--max-turns` (`≥6`) | `--resume <session_id>` | `stdin` | `permission_denials` | 미지원 (추정 금지) |
+| `codex.ts` (`CodexAdapter`) | 외부 wall-timeout (`≥120s`) | `exec resume <thread_id>` | `stdin` | `UNREPORTED` (`null`) | **지원** (정확한 구조화 2문구만 backoff) |
+| `agy.ts` (`AgyAdapter`) | `--print-timeout` (`≥60s`) | `--conversation <uuid>` | `argv` (`≤100KB`) | stream-json + stderr `auto-denied` | 미지원 (추정 금지) |
+
+새 4번째 하네스를 추가할 때는 `ProviderAdapter`를 구현해 `scripts/src/adapters/registry.ts`에 등록하면 되며 코어 수정은 0줄입니다. 미지원 기능은 `ProviderCapabilities`와 `unsupportedKnobs`로 정직하게 보고합니다.
+
+---
+
+## 실행 워크플로우와 비차단 소프트 가드레일
+
+![실행 워크플로우 · 체크포인트 재호출 · 비차단 소프트 가드레일: 연결 확인과 예산 배분 후 본작업을 실행하고, 열린 체크포인트(exit 75)에서는 비차단 가드레일이 추가 지침과 상향 예산을 회신해 동일 native 세션으로 재호출합니다.](assets/execution-guardrail-workflow.svg)
+
+- **종료 코드 규약**: `0` 네이티브 반환(`permission_denials` 확인) · `75` 열린 체크포인트(`input_required`, `budget_exhausted`, `timeout_checkpoint`, `capacity_deferred`) · `1` 종료 실패(`boundary_violation` 최우선) · `2` 입력/변경 오류 · `3` 중복/lock/종료됨 거절 · `4` 실행 중 프로세스 잔존.
+- **하위 호환 유지**: 기존 `scripts/discover.py`, `scripts/run_codex.py`, `scripts/task_executor.mjs`와 회귀 테스트 113건을 그대로 유지합니다. Claude Code 코드 작성 워커용 per-call 훅(`builder_write_guard.py`) 안내는 [builder-write-boundary.md](references/builder-write-boundary.md)에 있습니다.
+
+---
 
 ## 설치
 
-지휘자가 될 프로젝트에 폴더째 넣습니다. 워커 프로젝트에는 설치하지 않습니다. 저장소의 기본 브랜치는 `claude-code-control`이므로 이 브랜치를 지정해 받습니다.
+지휘자가 될 프로젝트에 폴더째 넣습니다. 워커 프로젝트에는 설치하지 않습니다.
 
 ```bash
-# Claude Code 지휘자는 .claude/skills, Codex CLI·Antigravity CLI 지휘자는 .agents/skills
+# Codex CLI · Antigravity CLI 지휘자는 .agents/skills, Claude Code 지휘자는 .claude/skills
 git clone -b worker-agent-control --single-branch \
   https://github.com/tbvjvsladla/hermes-subagent-control-plane.git .agents/skills/worker-agent-control
 rm -rf .agents/skills/worker-agent-control/.git   # 지휘 프로젝트의 Git에 스킬 파일로 넣을 때
 ```
 
-여러 하네스를 함께 쓰면 정본 폴더 한 곳에 두고 `.agents/skills/`(Codex·Antigravity CLI 공유)와 `.claude/skills/`(Claude Code)에 심볼릭 링크로 연결합니다.
+여러 하네스를 함께 쓰면 정본 폴더 한 곳에 두고 `.agents/skills/`(Codex · Antigravity CLI 공유)와 `.claude/skills/`(Claude Code)에 심볼릭 링크로 연결합니다.
 
-다음으로 로컬 설정 파일을 만듭니다(`config.json`은 Git 제외).
+다음으로 로컬 설정 파일을 만듭니다(`config.json`은 `.gitignore`에 의해 Git 제외).
 
 ```bash
 cd <스킬 폴더>
@@ -61,31 +82,38 @@ cp config.example.json config.json
 
 ## 필요 환경
 
-- Node.js 24+ (`scripts/cli.ts`, `scripts/src/**/*.ts`, `scripts/task_executor.mjs`, 외부 의존성 0)
-- Python 3.10+ (하위 호환 `discover.py`·`run_codex.py`·`builder_write_guard.py`, 표준 라이브러리만 사용)
-- Git (연결 확인 전후 비교, 실행기 `write_boundary`)
-- 워커 CLI: `claude`, `codex`, `agy` 중 사용하는 것(현재 사용자 인증·설정 상속, 자격증명 복사·출력 없음)
+- **Node.js 24+**: `scripts/cli.ts`, `scripts/src/**/*.ts`, `scripts/task_executor.mjs` (외부 의존성 0)
+- **Python 3.10+**: 하위 호환 `discover.py`, `run_codex.py`, `builder_write_guard.py` (표준 라이브러리만 사용)
+- **Git**: 연결 확인 전후 비교, 실행기 `write_boundary`
+- **워커 CLI**: `claude`, `codex`, `agy` 중 사용하는 것 (현재 사용자의 인증·설정을 상속하며 자격증명을 읽거나 복사하지 않음)
 
 ## 사용 예
 
 ```bash
-# 어댑터 목록 및 Provider별 난이도 예산표 조회
+# 1. 등록된 어댑터 capability 및 Provider별 난이도 예산표 확인
 node <skill-dir>/scripts/cli.ts adapters
 node <skill-dir>/scripts/cli.ts budget --provider agy --grade L1
 
-# 연결 확인 + 선택적 난이도 합승 (워커 밖 새 출력 경로)
+# 2. 읽기 전용 연결 확인 + 선택적 난이도 합승 (워커 밖 새 출력 경로)
 node <skill-dir>/scripts/cli.ts discover --provider agy --model <모델 ID> --effort low \
-  --task-summary "Update one file under allowed/" --output-dir <워커 밖 새 경로>
+  --task-summary "Update one file under allowed/ and verify" \
+  --output-dir <워커 밖 새 경로>
 
-# 본작업 실행 및 예산 증액 재개 (비차단 continuation_guidance 반환)
+# 3. 본작업 기동 및 예산 증액 재개 (비차단 continuation_guidance 반환)
 node <skill-dir>/scripts/cli.ts run <새-job-dir> --request <request.json>
 node <skill-dir>/scripts/cli.ts resume <같은-job-dir> --request <같은-request.json> \
   --budget-override '{"print_timeout_seconds":90,"attempt_timeout_seconds":150,"burst_seconds":300}'
+
+# 4. 워커 질문 중계 후 사용자 답 전달 재개
+node <skill-dir>/scripts/cli.ts resume <같은-job-dir> --request <같은-request.json> \
+  --answer <answer.json>
 ```
+
+상세 계약은 [SKILL.md](SKILL.md), [references/execution.md](references/execution.md), [references/task-executor.md](references/task-executor.md)를 참고합니다.
 
 ## 자체 시험
 
-실제 CLI·네트워크·모델을 부르지 않는 fixture 시험입니다.
+실제 CLI·네트워크·모델을 부르지 않는 오프라인 fixture 시험입니다(총 122건).
 
 ```bash
 T=$(mktemp -d) && TMPDIR=$T node --test <skill-dir>/scripts/checks/wac_v2.test.ts

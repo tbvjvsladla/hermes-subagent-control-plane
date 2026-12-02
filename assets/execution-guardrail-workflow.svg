@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="720" viewBox="0 0 1200 720" role="img" aria-labelledby="wf-title wf-desc" font-family="Pretendard, sans-serif" fill="#141413">
+  <title id="wf-title">실행 워크플로우 · 체크포인트 재호출 · 비차단 소프트 가드레일</title>
+  <desc id="wf-desc">연결 확인과 선택 난이도 합승에서 예산 배분, 본작업 실행, 종료 판정으로 이어진다. 열린 체크포인트(exit 75)에서는 비차단 소프트 가드레일이 추가 지침과 상향 예산을 회신해 동일 native 세션으로 재호출한다.</desc>
+  <defs>
+    <marker id="wf-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 Z" fill="#1B365D"/>
+    </marker>
+    <marker id="wf-arrow-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 Z" fill="#8b4513"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1200" height="720" fill="#f5f4ed"/>
+
+  <!-- Header -->
+  <text x="40" y="50" font-size="28" font-weight="700" fill="#1B365D">실행 워크플로우 · 체크포인트 재호출 · 비차단 소프트 가드레일</text>
+  <text x="40" y="80" font-size="18" fill="#504e49">재호출은 정상 운용으로 보고 거부하지 않으며, 가드레일은 무한 호출 방지용 추가 지침만 회신합니다</text>
+
+  <!-- Edges (zero crossings!) -->
+  <line data-edge="e-s1-s2" data-from="step-discover" data-to="step-budget" x1="270" y1="184" x2="318" y2="184" stroke="#1B365D" stroke-width="2.5" marker-end="url(#wf-arrow)"/>
+  <line data-edge="e-s2-s3" data-from="step-budget" data-to="step-run" x1="548" y1="184" x2="596" y2="184" stroke="#1B365D" stroke-width="2.5" marker-end="url(#wf-arrow)"/>
+  <line data-edge="e-s3-ok" data-from="step-run" data-to="out-pass" x1="826" y1="148" x2="880" y2="148" stroke="#1B365D" stroke-width="2.5" marker-end="url(#wf-arrow)"/>
+  <polyline data-edge="e-s3-open" data-from="step-run" data-to="out-open" points="826,184 854,184 854,320 880,320" fill="none" stroke="#8b4513" stroke-width="2.5" marker-end="url(#wf-arrow-accent)"/>
+  <line data-edge="e-s3-fail" data-from="step-run" data-to="out-fail" x1="744" y1="244" x2="744" y2="344" stroke="#504e49" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#wf-arrow)"/>
+
+  <polyline data-edge="e-open-guard" data-from="out-open" data-to="guardrail" points="1020,420 1020,548 820,548" fill="none" stroke="#8b4513" stroke-width="2.5" marker-end="url(#wf-arrow-accent)"/>
+  <polyline data-edge="e-guard-run" data-from="guardrail" data-to="step-run" points="320,548 156,548 156,296 648,296 648,244" fill="none" stroke="#8b4513" stroke-width="2.5" marker-end="url(#wf-arrow-accent)"/>
+
+  <!-- Top Row: 3 Main Steps -->
+  <rect data-node="step-discover" x="40" y="124" width="230" height="120" rx="8" fill="#faf9f5" stroke="#1B365D" stroke-width="2.5"/>
+  <text x="58" y="156" font-size="18" font-weight="700" fill="#1B365D">1. 연결 확인 (discover)</text>
+  <text x="58" y="184" font-size="16" fill="#141413">읽기 전용 · Git 무변경</text>
+  <text x="58" y="208" font-size="16" fill="#141413">선택 --task-summary</text>
+  <text x="58" y="232" font-size="16" fill="#504e49">→ grade_recommended</text>
+
+  <rect data-node="step-budget" x="318" y="124" width="230" height="120" rx="8" fill="#faf9f5" stroke="#1B365D" stroke-width="2.5"/>
+  <text x="336" y="156" font-size="18" font-weight="700" fill="#1B365D">2. 예산 배분 (budget)</text>
+  <text x="336" y="184" font-size="16" fill="#141413">S/L0~L4 → 제어 패턴</text>
+  <text x="336" y="208" font-size="16" fill="#141413">Provider별 knob 변환</text>
+  <text x="336" y="232" font-size="16" fill="#504e49">하한선(6t / 60s / 120s)</text>
+
+  <rect data-node="step-run" x="596" y="124" width="230" height="120" rx="8" fill="#EEF2F7" stroke="#1B365D" stroke-width="3"/>
+  <text x="614" y="156" font-size="18" font-weight="700" fill="#1B365D">3. 실행 · 재개 (run)</text>
+  <text x="614" y="184" font-size="16" fill="#141413">어댑터 CLI 기동</text>
+  <text x="614" y="208" font-size="16" fill="#141413">write_boundary 전후 대조</text>
+  <text x="614" y="232" font-size="16" fill="#504e49">동일 native 세션 추적</text>
+
+  <!-- Right Top: PASS Outcome -->
+  <rect data-node="out-pass" x="880" y="106" width="280" height="96" rx="8" fill="#E4ECF5" stroke="#1B365D" stroke-width="2.5"/>
+  <text x="900" y="138" font-size="18" font-weight="700" fill="#1B365D">네이티브 반환 (exit 0)</text>
+  <text x="900" y="164" font-size="16" fill="#141413">receipt.json (PASS)</text>
+  <text x="900" y="188" font-size="16" fill="#504e49">지휘자 산출물·거부 대조</text>
+
+  <!-- Right Middle: Open Checkpoint Outcome (exit 75) -->
+  <rect data-node="out-open" x="880" y="232" width="280" height="188" rx="8" fill="#f0e0d8" stroke="#8b4513" stroke-width="2.5"/>
+  <text x="900" y="264" font-size="18" font-weight="700" fill="#8b4513">열린 체크포인트 (exit 75)</text>
+  <text x="900" y="294" font-size="16" fill="#141413">• input_required (질문 중계)</text>
+  <text x="900" y="322" font-size="16" fill="#141413">• budget_exhausted (턴/시간)</text>
+  <text x="900" y="350" font-size="16" fill="#141413">• timeout_checkpoint (세션 보존)</text>
+  <text x="900" y="378" font-size="16" fill="#141413">• capacity_deferred (Codex)</text>
+  <text x="900" y="406" font-size="16" font-weight="700" fill="#8b4513">receipt 미발행 · 세션 유지</text>
+
+  <!-- Center Lower: Terminal Fail Outcome (clean vertical drop, zero crossing) -->
+  <rect data-node="out-fail" x="556" y="344" width="270" height="96" rx="8" fill="#faf9f5" stroke="#504e49" stroke-width="2"/>
+  <text x="576" y="376" font-size="18" font-weight="700" fill="#504e49">종료 실패 (exit 1)</text>
+  <text x="576" y="402" font-size="16" fill="#141413">boundary_violation (최우선)</text>
+  <text x="576" y="426" font-size="16" fill="#504e49">identity_mismatch · invalid_q</text>
+
+  <!-- Bottom Center: Non-Blocking Soft Guardrail -->
+  <rect data-node="guardrail" x="320" y="476" width="500" height="156" rx="8" fill="#faf9f5" stroke="#8b4513" stroke-width="3"/>
+  <rect x="320" y="476" width="500" height="40" rx="8" fill="#8b4513"/>
+  <text x="570" y="503" text-anchor="middle" font-size="18" font-weight="700" fill="#faf9f5">비차단 소프트 가드레일 · continuation_guidance</text>
+  <text x="342" y="542" font-size="16" fill="#141413">• 재호출 자체를 횟수 · 예산 조정 때문에 거부하지 않음</text>
+  <text x="342" y="568" font-size="16" fill="#141413">• 권장 상향 예산(1.5×, 축소 금지) + --budget-override 감사 기록</text>
+  <text x="342" y="594" font-size="16" fill="#141413">• soft_resume_limit(기본 5회) 초과 시 무한 호출 점검 지침 회신</text>
+  <text x="342" y="620" font-size="16" font-weight="700" fill="#8b4513">• 답 고정(--answer) 또는 예산 조정 후 동일 native 세션 재개</text>
+
+  <!-- Edge Labels with Generous Masks -->
+  <rect data-label-for="e-guard-run" x="200" y="278" width="336" height="36" rx="4" fill="#f5f4ed"/>
+  <text x="368" y="302" text-anchor="middle" font-size="16" font-weight="700" fill="#8b4513">resume (--budget-override / --answer)</text>
+
+  <!-- Footer -->
+  <text x="600" y="684" text-anchor="middle" font-size="18" font-weight="700" fill="#1B365D">scope ⊥ budget · 예산 부족 시 범위 억지 축소 금지, 감사 가능한 상향 재호출 + 가드레일 지침</text>
+</svg>
