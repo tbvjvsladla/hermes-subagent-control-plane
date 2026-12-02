@@ -3,13 +3,14 @@ name: worker-agent-control
 description: "이 스킬을 설치한 지휘 프로젝트의 오케스트레이터가 연결된 워커 프로젝트에게 작업·질의·검토를 위임하거나 응답을 중계할 때 사용한다. 기본 워커는 Claude Code이며 사용자가 Codex를 워커로 명시하면 Codex CLI를 호출한다. 사용자가 Antigravity CLI를 워커로 명시하면 agy를 호출한다. 여러 워커는 workspace·실행기·진입 지침을 프로필로 구분하며, 실제 대상 CLI의 연결·지침·권한·산출물을 확인한다. 지휘 프로젝트 자체의 단순 파일 조회에는 사용하지 않는다."
 license: MIT
 metadata:
-  version: "1.7.0"
+  version: "2.0.0"
   host: "harness-neutral project-local"
+  runtime: "Node.js 24+ (native .ts, zero dependencies) + Python 3.10+ legacy wrappers"
 ---
 
 # 워커 에이전트 제어
 
-이 스킬을 읽는 **지휘 프로젝트(이 스킬을 설치한 프로젝트)의 현재 하네스가 지휘자**다. 지휘자 하네스와 워커 CLI는 서로 독립이며 같은 종류여도 된다. 실제 워커 CLI는 **기본 Claude Code**, 사용자가 워커로 Codex를 요청하면 **Codex CLI**, Antigravity CLI를 요청하면 **agy**다. “너가 지휘해”처럼 지휘자를 가리키는 말은 워커 선택 변경이 아니다. 선택이 충돌할 때만 확인한다. 실패했다고 다른 CLI나 지휘자 직접 실행으로 조용히 대체하지 않는다.
+이 스킬을 읽는 **지휘 프로젝트(이 스킬을 설치한 프로젝트)의 현재 이너 하네스가 지휘자**다. 지휘자 하네스와 워커 CLI는 서로 독립이며 같은 종류여도 된다. 실제 워커 CLI는 **기본 Claude Code**, 사용자가 워커로 Codex를 요청하면 **Codex CLI**, Antigravity CLI를 요청하면 **agy**다. “너가 지휘해”처럼 지휘자를 가리키는 말은 워커 선택 변경이 아니다. 선택이 충돌할 때만 확인한다. 실패했다고 다른 CLI나 지휘자 직접 실행으로 조용히 대체하지 않는다.
 
 대상 설정은 로컬 `config.json` 또는 `--config <파일>`에서 읽는다. 로컬 설정이 없으면 [config.example.json](config.example.json)을 읽으며, 경로를 지정하기 전까지 연결 확인을 거부한다. 명시한 `--config`가 없으면 예시로 대체하지 않고 거부한다. 실제 경로가 든 `config.json`은 Git·공개본에서 제외한다.
 
@@ -35,6 +36,11 @@ metadata:
    - agy의 인증 사전점검은 `agy models`다(인증 상태 명령이 없다). `--model`을 줬으면 그 ID가 목록에 있어야 하고(`MODEL_NOT_LISTED`), stream-json의 `init.model`이 같아야 한다(`MODEL_MISMATCH`). effort는 이벤트에 보고되지 않으므로 `effort_observed: false`다.
 
    ```bash
+   # v2.0.0 통합 TypeScript CLI (Node 24+, 어댑터·예산표·grade 합승·비차단 재호출 가드레일)
+   node <skill-dir>/scripts/cli.ts adapters
+   node <skill-dir>/scripts/cli.ts budget --provider agy --grade L1
+   node <skill-dir>/scripts/cli.ts discover --output-dir <워커 밖의 새 경로> [--worker <워커명>] [--provider <claude|codex|agy>] [--task-summary "<과업 요약>"] [--model <모델 ID> --effort <low|medium|high|xhigh|max>]
+   # 하위 호환 Python discovery 진입점 (기존 호출자 유지)
    python3 <skill-dir>/scripts/discover.py --output-dir <지휘-프로젝트>/temp/worker-control/<새-attempt>
    python3 <skill-dir>/scripts/discover.py --provider codex --output-dir <지휘-프로젝트>/temp/worker-control/<새-attempt>
    python3 <skill-dir>/scripts/discover.py --worker <워커명> --output-dir <지휘-프로젝트>/temp/worker-control/<새-attempt>
@@ -52,7 +58,7 @@ metadata:
 프로필을 선택한 본작업에도 같은 workspace·provider·진입 지침을 적용한다. 연결 receipt의 워커명·경로·provider를 실제 호출과 대조한다. 특정 워커의 연결 성공을 다른 워커의 성공으로 재사용하지 않는다. 프로필 변경은 기존 연결 근거의 관련 조건을 다시 확인하는 시점이다.
 
 - 요청 원문, 승인된 범위, 기존 plan/checklist·재개 지점, 필요한 근거 경로, 금지 범위, 기대 산출물·검증을 프롬프트에 전달한다. 현재 하네스의 지시를 워커 프로젝트의 승인으로 확대하지 않는다.
-- 캠페인 변경이나 독립 검토를 맡기면 지휘 프로젝트가 선택한 스킬 중 이번 작업에 적용할 정본 `SKILL.md`와 참조, 실제 적용 범위와 근거를 돌려줄 위치를 프롬프트에 넣는다. 워커의 실행 환경에서 경로를 읽을 수 있는지 확인하고, 경로를 공유하지 않으면 지휘 프로젝트의 규칙에 따라 필요한 원문을 출처와 함께 전달한다. 워커 쪽 진입 지침을 읽는 것과 함께 착수 전에 확인하게 한다. 지휘 프로젝트에 캠페인 인계 규칙이 있으면 그 규칙도 따른다.
+- 캠페인 변경이나 독립 검토를 맡기면 지휘 프로젝트가 선택한 스킬 중 이번 작업에 적용할 정본 `SKILL.md`와 참조, 실제 적용 범위와 근거를 돌려줄 위치를 프롬프트에 넣는다. 워커의 실행 환경에서 경로를 읽을 수 있는지 확인하고, 경로를 공유하지 않으면 하네스규칙에 따라 필요한 원문을 출처와 함께 전달한다. 워커 쪽 진입 지침을 읽는 것과 함께 착수 전에 확인하게 한다. [캠페인 인계 규칙](../progress-monitor/references/monitor.md#단계를-맡기는-법)
 - 파일 편집·빌드·서빙·다운로드·배포 등은 사용자 요청과 워커 자체 절차의 승인 범위에서만 한다. 이미 유효한 승인·검사는 이어받는다. 워커 프로젝트의 내부 A2A는 그 프로젝트가 소유하며 여기서 재구현하거나 직접 서브노드를 제어하지 않는다.
 - CLI별 모델·권한·예산·세션·출력은 별개다. 모델 미지정 시 기존 설정을 사용한다. 세션 ID를 CLI 사이에서 공유하지 않는다. “마지막 세션” 대신 확인한 native ID로 재개한다(Claude `--resume <id>`, Codex `exec resume <id>`, agy `--conversation <id>`). agy의 `--continue`·`-c`(마지막 대화)는 쓰지 않는다.
 - 오래 걸리는 호출은 호스트가 제공하는 장기 실행 수단(예: Codex `exec_command`의 `session_id`·`write_stdin`, Claude Code의 백그라운드 Bash와 완료 알림)으로 진행을 확인하고 사용자에게 갱신한다. 사용자 중지 시 해당 호출을 중지하고 부분 산출물·재개 지점을 남긴다. 진행 출력 부재만으로 성공·hang을 단정하지 않는다.
@@ -75,7 +81,7 @@ metadata:
 - CLI exit 0·에이전트의 완료 선언과 업무 완료를 분리한다. 원본 로그·실제 파일·검사 결과를 대조한다. timeout/예산 소진 시 부분 산출물을 먼저 확인하고 남은 과업·권한·측정 예산에 맞춰 재개한다. 실패를 숨기거나 무조건 처음부터 반복하지 않는다.
 - 사용자가 capacity 이후 재개를 승인한 **모델/effort가 명시된 Codex 실행**에는 [한정 재시도 실행기](references/execution.md#capacity-이후-codex-재개)를 쓸 수 있다. 같은 native 세션·요청·권한을 유지하고 실제 capacity만 재시도한다. `capacity_deferred`는 전체 과업 종료가 아니며 다음 묶음으로 이어받는다. 다른 오류나 대화형 호스트 자체의 모델 제어를 이 기능으로 확대하지 않는다. 이 실행기는 Codex 전용이며, agy에는 capacity 재시도가 없다.
 
-외부에서 등록한 실행 요청을 같은 작업 디렉터리·native 세션으로 기동·조회·재개하고 원시 근거와 실행 receipt를 회수하려면 [중립 작업 실행기](references/task-executor.md)를 읽는다. 실행기는 업무 정답이나 최종 수용을 판정하지 않는다. 요청·관측·평가의 연계는 호출자가 소유한다. 공유 workspace의 본작업에는 요청의 선택 키 `write_boundary`(workspace 상대 경로 접두어)를 둘 수 있다. 실행기는 attempt 전후의 Git 상태를 대조해 경계 밖 쓰기나 HEAD 이동을 `boundary_violation`으로 끝낸다. provider와 무관하고, 되돌리지 않으며, Git이 무시하는 경로의 쓰기는 보지 못한다.
+외부에서 등록한 실행 요청을 같은 작업 디렉터리·native 세션으로 기동·조회·재개하고 원시 근거와 실행 receipt를 회수하려면 [중립 작업 실행기](references/task-executor.md)를 읽는다. v2.0.0 통합 CLI(`node <skill-dir>/scripts/cli.ts run|resume|status|receipt`)는 공통 코어(`scripts/src/core/`)와 3종 이너 하네스 어댑터(`scripts/src/adapters/{claude,codex,agy}.ts`)로 분리되어 있으며, `--task-summary` grade 합승·Provider별 예산표·`resume --budget-override` 불변 감사 기록·무한 호출 방지용 **비차단 소프트 가드레일(`continuation_guidance`)**을 제공한다(재호출 자체를 횟수·예산 조정으로 거부하지 않고 추가 지침으로 회신). 기존 `scripts/task_executor.mjs`도 하위 호환으로 유지된다. 실행기는 업무 정답이나 최종 수용을 판정하지 않는다. 요청·관측·평가의 연계는 호출자가 소유한다. 공유 workspace의 본작업에는 요청의 선택 키 `write_boundary`(workspace 상대 경로 접두어)를 둘 수 있다. 실행기는 attempt 전후의 Git 상태를 대조해 경계 밖 쓰기나 HEAD 이동을 `boundary_violation`으로 끝낸다. provider와 무관하고, 되돌리지 않으며, Git이 무시하는 경로의 쓰기는 보지 못한다.
 
 코드 작성 워커의 작업 폴더 밖 쓰기가 실제 확인됐거나 별도 쓰기 범위가 필요한 과업은 [선택적 쓰기 경계](references/builder-write-boundary.md)를 읽는다. per-call Claude 훅과 Linux child 내용쓰기 제한이며 전체 OS/네트워크 격리가 아니다. 실행기의 사후 Git 대조(`write_boundary`)와는 다른 장치다. 실제 운영·Terraform 역할에 자동 적용하지 않는다.
 

@@ -1,8 +1,17 @@
 # 중립 작업 실행기
 
-Node.js 24+ 기본 모듈만 사용하는 `scripts/task_executor.mjs`다. 하나의 공개 요청을 기존 Claude Code·Codex·Antigravity CLI(agy)로 실행하고 stdout/stderr·PID·native session·첫 종료 결과와 중립 실행 receipt를 남긴다. 실제 평가·main/sub 배치·캠페인 제어는 호출자가 소유한다. 이 실행기는 다른 도구를 선택하거나 부르지 않는다.
+Node.js 24+ 기본 모듈만 사용하는 통합 TypeScript CLI `scripts/cli.ts`(`scripts/src/core/` + `scripts/src/adapters/{claude,codex,agy}.ts`)와 하위 호환 실행기 `scripts/task_executor.mjs`다. 하나의 공개 요청을 기존 Claude Code·Codex·Antigravity CLI(agy)로 실행하고 stdout/stderr·PID·native session·첫 종료 결과와 중립 실행 receipt를 남긴다. 실제 평가·main/sub 배치·캠페인 제어는 호출자가 소유한다. 이 실행기는 다른 도구를 선택하거나 부르지 않는다.
 
 ```bash
+# v2.0.0 통합 TypeScript CLI (권장: 어댑터·예산표·--budget-override·비차단 continuation_guidance 지원)
+node <skill-dir>/scripts/cli.ts adapters
+node <skill-dir>/scripts/cli.ts budget --provider <claude|codex|agy> --grade <S|L0|L1|L2|L3|L4>
+node <skill-dir>/scripts/cli.ts run <새-job-dir> --request <request.json>
+node <skill-dir>/scripts/cli.ts status <job-dir>
+node <skill-dir>/scripts/cli.ts resume <같은-job-dir> --request <같은-request.json> [--budget-override <json-or-file>] [--answer <answer.json>]
+node <skill-dir>/scripts/cli.ts receipt <job-dir> [--close-open <NOT_RUN|FAIL> --note <이유>]
+
+# 하위 호환 1.x 진입점
 node <skill-dir>/scripts/task_executor.mjs run <새-job-dir> --request <request.json>
 node <skill-dir>/scripts/task_executor.mjs status <job-dir>
 node <skill-dir>/scripts/task_executor.mjs resume <같은-job-dir> --request <같은-request.json>
@@ -10,7 +19,7 @@ node <skill-dir>/scripts/task_executor.mjs resume <같은-job-dir> --request <�
 node <skill-dir>/scripts/task_executor.mjs receipt <job-dir>
 ```
 
-`run`/`resume`는 foreground의 한정된 실행 묶음이다. 호스트의 진행 세션으로 관측한다. 종료 0은 native 성공 반환(`permission_denials` 수를 확인한다), 75는 열린 체크포인트(capacity, 턴 예산이나 agy `print_timeout`, 또는 워커 질문 `input_required`), 1은 실행 실패, 2는 잘못되거나 변경된 입력 또는 답이 필요한 재개(`answer_required`), 3은 중복/lock/종료된 작업 등 재실행 거부, 4는 실행 중이거나 종료가 불명확해 기동하지 않았다는 뜻이다. 75이면 저장된 부분 결과와 상태를 확인하고 동일 요청으로 다음 묶음을 재개한다. `input_required`면 질문을 사용자에게 중계하고, 답을 받은 뒤 `--answer`로 재개한다. 한 묶음의 한도가 과업 수명이 아니다.
+`run`/`resume`는 foreground의 한정된 실행 묶음이다. 호스트의 진행 세션으로 관측한다. 종료 0은 native 성공 반환(`permission_denials` 수를 확인한다), 75는 열린 체크포인트(capacity, 턴 예산이나 agy `print_timeout`, 세션 관측된 `timeout_checkpoint`, 또는 워커 질문 `input_required`), 1은 실행 실패, 2는 잘못되거나 변경된 입력 또는 답이 필요한 재개(`answer_required`), 3은 중복/lock/종료된 작업 등 재실행 거부, 4는 실행 중이거나 종료가 불명확해 기동하지 않았다는 뜻이다. 75이면 저장된 부분 결과와 상태를 확인하고 동일 요청으로 다음 묶음을 재개한다. v2.0.0 `cli.ts`는 `--budget-override`로 예산(`max_turns`, `print_timeout_seconds`, `attempt_timeout_seconds`, `burst_seconds` 등)을 조정해 재개할 수 있으며(`job.budget_adjustments[]` 감사 기록), `soft_resume_limit`(기본 5회) 초과 시에도 재호출을 거부하지 않고 `continuation_guidance`에 무한 호출 점검용 추가 지침을 회신한다. `input_required`면 질문을 사용자에게 중계하고, 답을 받은 뒤 `--answer`로 재개한다. 한 묶음의 한도가 과업 수명이 아니다.
 
 ## 입력
 

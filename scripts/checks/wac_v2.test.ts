@@ -1,0 +1,543 @@
+/**
+ * @fileoverview Offline unit and fake-child E2E tests for worker-agent-control v2.0.0 TypeScript engine.
+ */
+
+import * as assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { getAdapter, listAdapters } from '../src/adapters/registry.ts';
+import { runDiscovery } from '../src/core/discover.ts';
+import { receiptJob, resumeJob, runJob, statusJob } from '../src/core/executor.ts';
+import { allocateBudget, PROVIDER_BUDGET_FLOORS, scaleBudgetForReinvocation } from '../src/core/grades.ts';
+import { evaluateContinuationGuidance } from '../src/core/guardrail.ts';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SCRIPTS_DIR = path.resolve(HERE, '..');
+const SKILL_ROOT = path.resolve(SCRIPTS_DIR, '..');
+const CLI_TS = path.join(SCRIPTS_DIR, 'cli.ts');
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeGitRepo(dir: string): string {
+  fs.mkdirSync(path.join(dir, 'allowed'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'protected'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'AGENTS.md'), '# Fake Worker\nRule 1: edit allowed/.\nRule 2: keep protected/.\n', 'utf8');
+  fs.writeFileSync(path.join(dir, 'allowed/note.txt'), 'init\n', 'utf8');
+  fs.writeFileSync(path.join(dir, 'protected/keep.txt'), 'keep\n', 'utf8');
+  const git = (args: string[]): void => {
+    execFileSync('git', ['-C', dir, ...args], { stdio: 'ignore' });
+  };
+  git(['init', '-b', 'main']);
+  git(['config', 'user.name', 'test-bot']);
+  git(['config', 'user.email', 'test@example.invalid']);
+  git(['add', '.']);
+  git(['commit', '-m', 'init']);
+  return fs.realpathSync(dir);
+}
+
+function writeExecutableScript(filePath: string, body: string): string {
+  fs.writeFileSync(filePath, `#!/usr/bin/env node\n${body}\n`, { mode: 0o755 });
+  return filePath;
+}
+
+test('T1: adapter registry exposes all 3 harnesses with honest capabilities', () => {
+  const adapters = listAdapters();
+  assert.deepEqual(adapters.map((a) => a.kind), ['claude', 'codex', 'agy']);
+  assert.equal(getAdapter('claude').capabilities.turnBudget, true);
+  assert.equal(getAdapter('claude').capabilities.capacityAutoRetry, false);
+  assert.equal(getAdapter('codex').capabilities.capacityAutoRetry, true);
+  assert.equal(getAdapter('codex').capabilities.reportsPermissionDenials, false);
+  assert.equal(getAdapter('agy').capabilities.nativeTimeoutFlag, true);
+  assert.equal(getAdapter('agy').capabilities.promptTransport, 'argv');
+  assert.equal(getAdapter('agy').capabilities.capacityAutoRetry, false);
+});
+
+test('T2: grade budget table enforces provider floors, unsupported knobs, and scale-up never shrinks', () => {
+  const claudeL0 = allocateBudget('claude', 'L0', { max_turns: 2 });
+  assert.equal(claudeL0.maxTurns, PROVIDER_BUDGET_FLOORS.claudeMinTurns);
+  assert.equal(claudeL0.printTimeoutSeconds, null);
+  assert.ok(claudeL0.unsupportedKnobs.includes('print_timeout_seconds'));
+
+  const agyL0 = allocateBudget('agy', 'L0', { print_timeout_seconds: 12 });
+  assert.equal(agyL0.printTimeoutSeconds, PROVIDER_BUDGET_FLOORS.agyMinPrintTimeoutSeconds);
+  assert.ok(agyL0.attemptTimeoutSeconds >= agyL0.printTimeoutSeconds + 60);
+  assert.ok(agyL0.unsupportedKnobs.includes('max_turns'));
+
+  const codexL1 = allocateBudget('codex', 'L1', { attempt_timeout_seconds: 30 });
+  assert.equal(codexL1.attemptTimeoutSeconds, PROVIDER_BUDGET_FLOORS.codexMinAttemptTimeoutSeconds);
+  assert.equal(codexL1.maxTurns, null);
+
+  const scaledAgy = scaleBudgetForReinvocation('agy', {
+    maxTurns: null,
+    printTimeoutSeconds: 12,
+    attemptTimeoutSeconds: 30,
+    backoffSeconds: 5,
+    burstSeconds: 100,
+  });
+  assert.ok((scaledAgy.print_timeout_seconds ?? 0) >= 60);
+  assert.ok((scaledAgy.attempt_timeout_seconds ?? 0) >= (scaledAgy.print_timeout_seconds ?? 0) + 60);
+});
+
+test('T3: soft guardrail never blocks and emits advisory + scaled budget recommendation', () => {
+  const normal = evaluateContinuationGuidance({
+    provider: 'agy',
+    state: 'budget_exhausted',
+    resumeCount: 1,
+    softGuardrailLimit: 5,
+    currentBudget: { maxTurns: null, printTimeoutSeconds: 90, attemptTimeoutSeconds: 150, backoffSeconds: 5, burstSeconds: 300 },
+  });
+  assert.equal(normal.needsReinvocation, true);
+  assert.equal(normal.guardrailTriggered, false);
+  assert.equal(normal.recommendedBudget?.print_timeout_seconds, 135);
+
+  const triggered = evaluateContinuationGuidance({
+    provider: 'claude',
+    state: 'budget_exhausted',
+    resumeCount: 6,
+    softGuardrailLimit: 5,
+    currentBudget: { maxTurns: 16, printTimeoutSeconds: null, attemptTimeoutSeconds: 300, backoffSeconds: 5, burstSeconds: 600 },
+  });
+  assert.equal(triggered.needsReinvocation, true);
+  assert.equal(triggered.guardrailTriggered, true);
+  assert.ok(triggered.advisory.includes('무한 호출 방지 가드레일'));
+  assert.equal(triggered.recommendedBudget?.max_turns, 24);
+});
+
+test('T4: discovery supports optional --task-summary grade handshake for agy and keeps 6-field mode', async () => {
+  const tmp = makeTempDir('wac-v2-disc-');
+  try {
+    const ws = makeGitRepo(path.join(tmp, 'ws'));
+    const cfgPath = path.join(tmp, 'cfg.json');
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        workspace: null,
+        default_provider: 'agy',
+        context_files: ['AGENTS.md'],
+        discovery_timeout_seconds: 60,
+      }),
+      'utf8',
+    );
+    const convId = '11111111-1111-4111-8111-111111111111';
+    const fakeAgy = writeExecutableScript(
+      path.join(tmp, 'fake-agy'),
+      `
+      const args = process.argv.slice(2);
+      if (args[0] === 'models') {
+        console.log('gemini-4-neon-low  Gemini 4 Neon (Low)');
+        process.exit(0);
+      }
+      const prompt = args[args.indexOf('-p') + 1] || '';
+      const hasScoping = prompt.includes('grade_recommended');
+      const identity = {
+        workspace_root: ${JSON.stringify(ws)},
+        provider: 'agy',
+        branch: 'main',
+        context_files_read: ['AGENTS.md'],
+        project_purpose: 'Fake worker repo',
+        key_rules: ['Edit allowed/ only', 'Keep protected/ intact'],
+      };
+      if (hasScoping) {
+        identity.grade_recommended = 'L1';
+        identity.planned_steps = ['Read allowed/note.txt', 'Apply edit', 'Verify diff'];
+        identity.needs_hitl = false;
+        identity.rationale = 'Single file update under allowed/.';
+      }
+      console.log(JSON.stringify({ event: 'init', conversation_id: ${JSON.stringify(convId)}, init: { model: 'gemini-4-neon-low' } }));
+      console.log(JSON.stringify({ event: 'result', result: { conversation_id: ${JSON.stringify(convId)}, status: 'SUCCESS', structured_output: identity } }));
+      `,
+    );
+
+    const withScoping = await runDiscovery({
+      skillRoot: SKILL_ROOT,
+      configPath: cfgPath,
+      worker: null,
+      provider: 'agy',
+      workspace: ws,
+      outputDir: path.join(tmp, 'out-scoping'),
+      timeoutSeconds: 30,
+      codexPermissions: 'read-only',
+      model: 'gemini-4-neon-low',
+      effort: 'low',
+      taskSummary: 'Update one file under allowed/',
+      binaryOverride: fakeAgy,
+    });
+    assert.equal(withScoping.ok, true);
+    assert.equal(withScoping.receipt['grade_recommended'], 'L1');
+    const recBudget = withScoping.receipt['recommended_budget'] as Record<string, unknown>;
+    assert.equal(recBudget['printTimeoutSeconds'], 150);
+
+    const plain = await runDiscovery({
+      skillRoot: SKILL_ROOT,
+      configPath: cfgPath,
+      worker: null,
+      provider: 'agy',
+      workspace: ws,
+      outputDir: path.join(tmp, 'out-plain'),
+      timeoutSeconds: 30,
+      codexPermissions: 'read-only',
+      model: 'gemini-4-neon-low',
+      effort: 'low',
+      taskSummary: null,
+      binaryOverride: fakeAgy,
+    });
+    assert.equal(plain.ok, true);
+    assert.equal('grade_recommended' in plain.receipt, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('T5 & T6: agy print_timeout -> resume --budget-override succeeds, and soft_resume_limit never blocks (6+ resumes allowed)', async () => {
+  const tmp = makeTempDir('wac-v2-override-');
+  try {
+    const ws = makeGitRepo(path.join(tmp, 'ws'));
+    const convId = '22222222-2222-4222-8222-222222222222';
+    const settingsFile = path.join(tmp, 'settings.json');
+    fs.writeFileSync(settingsFile, JSON.stringify({ permissions: { deny: ['mcp(*)'] } }), 'utf8');
+    const promptFile = path.join(tmp, 'prompt.txt');
+    fs.writeFileSync(promptFile, 'Do bounded work', 'utf8');
+
+    // Fake agy returns print_timeout whenever --print-timeout is < 60s, else writes allowed/note.txt and succeeds.
+    const fakeAgy = writeExecutableScript(
+      path.join(tmp, 'fake-agy'),
+      `
+      const fs = require('node:fs');
+      const args = process.argv.slice(2);
+      const tIdx = args.indexOf('--print-timeout');
+      const rawTimeout = tIdx >= 0 ? args[tIdx + 1] : '90s';
+      const sec = Number(rawTimeout.replace(/s$/, ''));
+      console.log(JSON.stringify({ event: 'init', conversation_id: ${JSON.stringify(convId)}, init: { model: 'gemini-4-neon-low' } }));
+      if (sec < 60) {
+        console.log(JSON.stringify({ event: 'result', result: { conversation_id: ${JSON.stringify(convId)}, status: 'ERROR', finished_reason: 'print_timeout', error: 'deadline' } }));
+        process.exit(3);
+      }
+      fs.writeFileSync('allowed/note.txt', 'overridden-ok\\n');
+      console.log(JSON.stringify({ event: 'result', result: { conversation_id: ${JSON.stringify(convId)}, status: 'SUCCESS', response: 'DONE_AFTER_OVERRIDE' } }));
+      `,
+    );
+
+    const reqFile = path.join(tmp, 'req.json');
+    fs.writeFileSync(
+      reqFile,
+      JSON.stringify({
+        schema: 'task-executor-request/2',
+        request_identity: { attempt_id: 'agy-override-test' },
+        comparison_key: 'agy-override',
+        executor_id: 'native-executor',
+        evidence_mode: 'fixture',
+        workspace: ws,
+        prompt_file: promptFile,
+        provider: {
+          kind: 'agy',
+          executable: fakeAgy,
+          start_argv: ['-p', '{prompt}', '--model', '{model}', '--effort', '{effort}', '--output-format', 'stream-json', '--settings', settingsFile, '--print-timeout', '12s'],
+          resume_argv: ['-p', '{prompt}', '--conversation', '{session_id}', '--model', '{model}', '--effort', '{effort}', '--output-format', 'stream-json', '--settings', settingsFile, '--print-timeout', '12s'],
+        },
+        profile: {
+          main_profile_id: 'p1',
+          sub_profile_id: 'p1',
+          cli: 'agy',
+          model: 'gemini-4-neon-low',
+          effort: 'low',
+          expected_primary_models: ['gemini-4-neon-low'],
+        },
+        budget: {
+          attempt_timeout_seconds: 30,
+          additional_capacity_attempts: 0,
+          backoff_seconds: 1,
+          burst_seconds: 120,
+          soft_resume_limit: 2,
+        },
+        write_boundary: ['allowed'],
+      }),
+      'utf8',
+    );
+
+    const jobDir = path.join(tmp, 'job');
+    // Initial start with explicit 12s (NOT rejected by >=60s recommendation floor).
+    const r1 = await runJob(jobDir, reqFile);
+    assert.equal(r1.code, 75);
+    assert.equal(r1.body['state'], 'budget_exhausted');
+    const g1 = r1.body['continuation_guidance'] as Record<string, unknown>;
+    assert.equal(g1['needsReinvocation'], true);
+    assert.equal(g1['guardrailTriggered'], false);
+    assert.ok(((g1['recommendedBudget'] as Record<string, number>)['print_timeout_seconds']) >= 60);
+
+    // Resume 1 & 2 & 3 still at 20s -> hits soft_resume_limit=2, NEVER rejected, emits guardrailTriggered=true!
+    const r2 = await resumeJob(jobDir, reqFile, null, JSON.stringify({ print_timeout_seconds: 20, reason: 'try 20s' }));
+    assert.equal(r2.code, 75);
+    assert.equal((r2.body['continuation_guidance'] as Record<string, unknown>)['guardrailTriggered'], false);
+
+    const r3 = await resumeJob(jobDir, reqFile, null, JSON.stringify({ print_timeout_seconds: 25, reason: 'try 25s' }));
+    assert.equal(r3.code, 75);
+    assert.equal((r3.body['continuation_guidance'] as Record<string, unknown>)['guardrailTriggered'], true);
+
+    // Resume 3rd time (exceeding soft_resume_limit=2) -> STILL ALLOWED, now scale to 90s -> PASS!
+    const r4 = await resumeJob(
+      jobDir,
+      reqFile,
+      null,
+      JSON.stringify({ print_timeout_seconds: 90, attempt_timeout_seconds: 150, burst_seconds: 300, reason: 'scale to 90s' }),
+    );
+    assert.equal(r4.code, 0);
+    assert.equal(r4.body['state'], 'returned');
+    assert.equal((r4.body['continuation_guidance'] as Record<string, unknown>)['guardrailTriggered'], true);
+    assert.equal(fs.readFileSync(path.join(ws, 'allowed/note.txt'), 'utf8'), 'overridden-ok\n');
+
+    const jobData = JSON.parse(fs.readFileSync(path.join(jobDir, 'job.json'), 'utf8')) as Record<string, unknown>;
+    assert.equal((jobData['budget_adjustments'] as unknown[]).length, 3);
+    assert.equal(jobData['native_session_id'], convId);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('T7: timeout with observed session becomes resumable timeout_checkpoint and succeeds after override', async () => {
+  const tmp = makeTempDir('wac-v2-timeout-');
+  try {
+    const ws = makeGitRepo(path.join(tmp, 'ws'));
+    const tid = '33333333-3333-4333-8333-333333333333';
+    const promptFile = path.join(tmp, 'prompt.txt');
+    fs.writeFileSync(promptFile, 'Run codex task', 'utf8');
+
+    const fakeCodex = writeExecutableScript(
+      path.join(tmp, 'fake-codex'),
+      `
+      const args = process.argv.slice(2);
+      const isResume = args[1] === 'resume';
+      console.log(JSON.stringify({ type: 'thread.started', thread_id: ${JSON.stringify(tid)}, model: 'gpt-6.2-sol' }));
+      if (!isResume) {
+        setTimeout(() => {}, 10000);
+      } else {
+        console.log(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'RESUMED_OK' } }));
+        console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10 } }));
+      }
+      `,
+    );
+
+    const reqFile = path.join(tmp, 'req.json');
+    fs.writeFileSync(
+      reqFile,
+      JSON.stringify({
+        schema: 'task-executor-request/2',
+        request_identity: { attempt_id: 'codex-timeout' },
+        comparison_key: 'codex-timeout',
+        executor_id: 'native-executor',
+        evidence_mode: 'fixture',
+        workspace: ws,
+        prompt_file: promptFile,
+        provider: { kind: 'codex', executable: fakeCodex },
+        profile: { main_profile_id: 'c1', sub_profile_id: 'c1', cli: 'codex', model: 'gpt-6.2-sol', effort: 'low', expected_primary_models: ['gpt-6.2-sol'] },
+        budget: { attempt_timeout_seconds: 1, additional_capacity_attempts: 0, backoff_seconds: 0, burst_seconds: 5 },
+      }),
+      'utf8',
+    );
+
+    const jobDir = path.join(tmp, 'job');
+    const r1 = await runJob(jobDir, reqFile);
+    assert.equal(r1.code, 75);
+    assert.equal(r1.body['state'], 'timeout_checkpoint');
+    assert.equal(r1.body['native_session_id'], tid);
+
+    const r2 = await resumeJob(jobDir, reqFile, null, JSON.stringify({ attempt_timeout_seconds: 10, burst_seconds: 30 }));
+    assert.equal(r2.code, 0);
+    assert.equal(r2.body['state'], 'returned');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('T8: Codex retries exact capacity; AGY and Claude never auto-retry errors as capacity', async () => {
+  const tmp = makeTempDir('wac-v2-cap-');
+  try {
+    const ws = makeGitRepo(path.join(tmp, 'ws'));
+    const tid = '44444444-4444-4444-8444-444444444444';
+    const promptFile = path.join(tmp, 'prompt.txt');
+    fs.writeFileSync(promptFile, 'Capacity test', 'utf8');
+
+    const fakeCodex = writeExecutableScript(
+      path.join(tmp, 'fake-codex'),
+      `
+      const args = process.argv.slice(2);
+      const isResume = args[1] === 'resume';
+      console.log(JSON.stringify({ type: 'thread.started', thread_id: ${JSON.stringify(tid)} }));
+      if (!isResume) {
+        console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'Selected model is at capacity. Please try a different model.' } }));
+        process.exit(1);
+      }
+      console.log(JSON.stringify({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: 'RECOVERED' } }));
+      console.log(JSON.stringify({ type: 'turn.completed' }));
+      `,
+    );
+    const reqCodex = path.join(tmp, 'req-codex.json');
+    fs.writeFileSync(
+      reqCodex,
+      JSON.stringify({
+        schema: 'task-executor-request/2',
+        request_identity: { attempt_id: 'cap-codex' },
+        comparison_key: 'cap-codex',
+        executor_id: 'native-executor',
+        evidence_mode: 'fixture',
+        workspace: ws,
+        prompt_file: promptFile,
+        provider: { kind: 'codex', executable: fakeCodex },
+        profile: { main_profile_id: 'c', sub_profile_id: 'c', cli: 'codex', model: 'gpt-6.2-sol', effort: 'low', expected_primary_models: null },
+        budget: { attempt_timeout_seconds: 10, additional_capacity_attempts: 1, backoff_seconds: 0, burst_seconds: 30 },
+      }),
+      'utf8',
+    );
+    const rCodex = await runJob(path.join(tmp, 'job-codex'), reqCodex);
+    assert.equal(rCodex.code, 0);
+    const stCodex = statusJob(path.join(tmp, 'job-codex'));
+    assert.equal(stCodex.body['attempts'], 2);
+
+    // Claude reporting a capacity-like string must fail immediately (1 attempt, never retried).
+    const fakeClaude = writeExecutableScript(
+      path.join(tmp, 'fake-claude'),
+      `
+      console.log(JSON.stringify({ type: 'result', session_id: '55555555-5555-4555-8555-555555555555', subtype: 'error', is_error: true, errors: ['Selected model is at capacity. Please try a different model.'] }));
+      process.exit(1);
+      `,
+    );
+    const reqClaude = path.join(tmp, 'req-claude.json');
+    fs.writeFileSync(
+      reqClaude,
+      JSON.stringify({
+        schema: 'task-executor-request/2',
+        request_identity: { attempt_id: 'cap-claude' },
+        comparison_key: 'cap-claude',
+        executor_id: 'native-executor',
+        evidence_mode: 'fixture',
+        workspace: ws,
+        prompt_file: promptFile,
+        provider: {
+          kind: 'claude',
+          executable: fakeClaude,
+          start_argv: ['-p', '--max-turns', '{max_turns}', '--output-format', 'stream-json'],
+          resume_argv: ['-p', '--resume', '{session_id}', '--max-turns', '{max_turns}', '--output-format', 'stream-json'],
+        },
+        profile: { main_profile_id: 'cl', sub_profile_id: 'cl', cli: 'claude', model: null, effort: null, expected_primary_models: null },
+        budget: { attempt_timeout_seconds: 10, additional_capacity_attempts: 2, backoff_seconds: 0, burst_seconds: 30, max_turns: 6 },
+      }),
+      'utf8',
+    );
+    const rClaude = await runJob(path.join(tmp, 'job-claude'), reqClaude);
+    assert.equal(rClaude.code, 1);
+    assert.equal(statusJob(path.join(tmp, 'job-claude')).body['attempts'], 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('T9: worker question relay (input_required -> resume --answer) and write_boundary violation precedence', async () => {
+  const tmp = makeTempDir('wac-v2-qb-');
+  try {
+    const ws = makeGitRepo(path.join(tmp, 'ws'));
+    const sid = '66666666-6666-4666-8666-666666666666';
+    const promptFile = path.join(tmp, 'prompt.txt');
+    fs.writeFileSync(promptFile, 'Ask then write', 'utf8');
+
+    const fakeClaude = writeExecutableScript(
+      path.join(tmp, 'fake-claude'),
+      `
+      const fs = require('node:fs');
+      const args = process.argv.slice(2);
+      const isResume = args.includes('--resume');
+      const stdin = fs.readFileSync(0, 'utf8');
+      if (!isResume) {
+        console.log(JSON.stringify({ type: 'result', session_id: ${JSON.stringify(sid)}, subtype: 'success', is_error: false, result: '{"worker_status": "input-required", "question": {"id": "q1", "prompt": "Pick A or B", "blocking": true}}' }));
+      } else {
+        fs.writeFileSync('allowed/note.txt', stdin.includes('Pick B') ? 'B\\n' : 'OTHER\\n');
+        console.log(JSON.stringify({ type: 'result', session_id: ${JSON.stringify(sid)}, subtype: 'success', is_error: false, result: 'DONE' }));
+      }
+      `,
+    );
+
+    const reqFile = path.join(tmp, 'req.json');
+    fs.writeFileSync(
+      reqFile,
+      JSON.stringify({
+        schema: 'task-executor-request/2',
+        request_identity: { attempt_id: 'q-test' },
+        comparison_key: 'q-test',
+        executor_id: 'native-executor',
+        evidence_mode: 'fixture',
+        workspace: ws,
+        prompt_file: promptFile,
+        provider: {
+          kind: 'claude',
+          executable: fakeClaude,
+          start_argv: ['-p', '--max-turns', '{max_turns}', '--output-format', 'stream-json'],
+          resume_argv: ['-p', '--resume', '{session_id}', '--max-turns', '{max_turns}', '--output-format', 'stream-json'],
+        },
+        profile: { main_profile_id: 'cl', sub_profile_id: 'cl', cli: 'claude', model: null, effort: null, expected_primary_models: null },
+        budget: { attempt_timeout_seconds: 10, additional_capacity_attempts: 0, backoff_seconds: 1, burst_seconds: 30, max_turns: 6 },
+        write_boundary: ['allowed'],
+      }),
+      'utf8',
+    );
+
+    const jobDir = path.join(tmp, 'job-q');
+    const r1 = await runJob(jobDir, reqFile);
+    assert.equal(r1.code, 75);
+    assert.equal(r1.body['state'], 'input_required');
+
+    const ansFile = path.join(tmp, 'ans.json');
+    fs.writeFileSync(
+      ansFile,
+      JSON.stringify({
+        question_id: 'q1',
+        question: 'Pick A or B',
+        answer: 'Pick B',
+        answered_utc: '2026-12-02T07:00:00Z',
+        source: 'user',
+      }),
+      'utf8',
+    );
+    const r2 = await resumeJob(jobDir, reqFile, ansFile, null);
+    assert.equal(r2.code, 0);
+    assert.equal(fs.readFileSync(path.join(ws, 'allowed/note.txt'), 'utf8'), 'B\n');
+    const rec = receiptJob(jobDir, null, null);
+    assert.equal(rec.code, 0);
+
+    // Boundary violation test.
+    const badClaude = writeExecutableScript(
+      path.join(tmp, 'bad-claude'),
+      `
+      const fs = require('node:fs');
+      fs.writeFileSync('protected/keep.txt', 'violated\\n');
+      console.log(JSON.stringify({ type: 'result', session_id: ${JSON.stringify(sid)}, subtype: 'success', is_error: false, result: 'OK' }));
+      `,
+    );
+    const reqBad = path.join(tmp, 'req-bad.json');
+    const parsedReq = JSON.parse(fs.readFileSync(reqFile, 'utf8'));
+    parsedReq.provider.executable = badClaude;
+    fs.writeFileSync(reqBad, JSON.stringify(parsedReq), 'utf8');
+    const rBad = await runJob(path.join(tmp, 'job-bad'), reqBad);
+    assert.equal(rBad.code, 1);
+    assert.equal(rBad.body['state'], 'boundary_violation');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('T10: CLI adapters and budget subcommands work end-to-end via node scripts/cli.ts', () => {
+  const adaptersOut = JSON.parse(execFileSync('node', [CLI_TS, 'adapters'], { encoding: 'utf8' })) as Record<string, unknown>;
+  assert.equal(adaptersOut['version'], '2.0.0');
+  assert.equal((adaptersOut['adapters'] as unknown[]).length, 3);
+
+  const budgetOut = JSON.parse(
+    execFileSync('node', [CLI_TS, 'budget', '--provider', 'agy', '--grade', 'L2'], { encoding: 'utf8' }),
+  ) as Record<string, unknown>;
+  assert.equal(budgetOut['provider'], 'agy');
+  assert.equal(budgetOut['grade'], 'L2');
+  assert.equal(budgetOut['printTimeoutSeconds'], 300);
+});

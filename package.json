@@ -1,0 +1,14 @@
+{
+  "name": "worker-agent-control",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Harness-neutral orchestrator-worker control skill (Claude Code, Codex CLI, Antigravity CLI) - TypeScript, Node 24+, zero runtime dependencies",
+  "scripts": {
+    "test:v2": "node --test scripts/checks/wac_v2.test.ts",
+    "test:legacy": "node --test scripts/checks/task_executor.test.mjs"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

@@ -1,39 +1,39 @@
 {
   "manifest_version": "2.0.0",
   "package": "worker-agent-control",
-  "version": "1.7.0",
+  "version": "2.0.0",
   "inventory_excludes": [
     "PACKAGE_MANIFEST.json",
     ".git",
     "config.json",
     "__pycache__"
   ],
-  "file_count": 19,
+  "file_count": 34,
   "files": [
     {
       "path": ".gitignore",
       "bytes": 35,
-      "mode": "0664"
+      "mode": "0644"
     },
     {
       "path": "LICENSE",
       "bytes": 1062,
-      "mode": "0664"
+      "mode": "0644"
     },
     {
       "path": "README.md",
-      "bytes": 8592,
-      "mode": "0664"
+      "bytes": 8772,
+      "mode": "0644"
     },
     {
       "path": "SKILL.md",
-      "bytes": 15384,
-      "mode": "0664"
+      "bytes": 16604,
+      "mode": "0644"
     },
     {
       "path": "agents/openai.yaml",
       "bytes": 297,
-      "mode": "0664"
+      "mode": "0644"
     },
     {
       "path": "config.example.json",
@@ -41,69 +41,144 @@
       "mode": "0664"
     },
     {
+      "path": "package.json",
+      "bytes": 450,
+      "mode": "0644"
+    },
+    {
       "path": "references/adaptation.md",
-      "bytes": 8060,
-      "mode": "0664"
+      "bytes": 9628,
+      "mode": "0644"
     },
     {
       "path": "references/builder-write-boundary.md",
       "bytes": 4566,
-      "mode": "0664"
+      "mode": "0644"
     },
     {
       "path": "references/execution.md",
-      "bytes": 18963,
-      "mode": "0664"
+      "bytes": 19183,
+      "mode": "0644"
     },
     {
       "path": "references/task-executor.md",
-      "bytes": 20852,
-      "mode": "0664"
+      "bytes": 22062,
+      "mode": "0644"
     },
     {
       "path": "scripts/builder_write_guard.py",
       "bytes": 4315,
-      "mode": "0664"
+      "mode": "0644"
     },
     {
       "path": "scripts/checks/task_executor.test.mjs",
       "bytes": 123212,
-      "mode": "0664"
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/checks/wac_v2.test.ts",
+      "bytes": 23710,
+      "mode": "0644"
     },
     {
       "path": "scripts/claude_builder_hook.py",
       "bytes": 2468,
-      "mode": "0664"
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/cli.ts",
+      "bytes": 6195,
+      "mode": "0644"
     },
     {
       "path": "scripts/discover.py",
       "bytes": 22425,
-      "mode": "0664"
+      "mode": "0644"
     },
     {
       "path": "scripts/prepare_builder_guard.py",
       "bytes": 4158,
-      "mode": "0664"
+      "mode": "0644"
     },
     {
       "path": "scripts/run_codex.py",
       "bytes": 9923,
-      "mode": "0664"
+      "mode": "0644"
     },
     {
       "path": "scripts/selftest_discover.py",
       "bytes": 24298,
-      "mode": "0664"
+      "mode": "0644"
     },
     {
       "path": "scripts/selftest_run_codex.py",
       "bytes": 8167,
-      "mode": "0664"
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/src/adapters/agy.ts",
+      "bytes": 15292,
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/src/adapters/claude.ts",
+      "bytes": 12445,
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/src/adapters/codex.ts",
+      "bytes": 12228,
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/src/adapters/common.ts",
+      "bytes": 5027,
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/src/adapters/registry.ts",
+      "bytes": 1693,
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/src/core/config.ts",
+      "bytes": 4692,
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/src/core/discover.ts",
+      "bytes": 18470,
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/src/core/executor.ts",
+      "bytes": 54255,
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/src/core/git_boundary.ts",
+      "bytes": 8622,
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/src/core/grades.ts",
+      "bytes": 8503,
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/src/core/guardrail.ts",
+      "bytes": 4152,
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/src/core/types.ts",
+      "bytes": 8521,
+      "mode": "0644"
     },
     {
       "path": "scripts/task_executor.mjs",
       "bytes": 80478,
-      "mode": "0664"
+      "mode": "0644"
     }
   ]
 }

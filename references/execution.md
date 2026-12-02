@@ -33,8 +33,8 @@
   - 실행기로 부를 때는 [중립 작업 실행기](task-executor.md)의 agy 템플릿을 쓴다(`-p {prompt}`, 재개 `--conversation {session_id}`).
   - 세션 설정에는 과업에 필요 없는 도구 종류의 deny 규칙을 둔다. `--dangerously-skip-permissions`를 자동으로 더하지 않는다.
   - `--continue`·`-c`(마지막 대화), `--add-dir`(workspace 밖 쓰기 영역), `--remote-agent`·`--remote-control`(원격 실행), `-i`·`--prompt-interactive`(대화형)는 쓰지 않는다. 실행기는 이 토큰을 거부한다.
-- 시간 예산: agy에는 턴 예산이 없고 `--print-timeout`이 그 자리다.
-  - 만료는 exit 3, `result.status: ERROR`, `finished_reason: print_timeout`이다. 실행기는 이를 `budget_exhausted`(열린 체크포인트)로 두고 같은 conversation으로 재개한다.
+- 시간 예산: agy에는 턴 예산이 없고 `--print-timeout`이 그 자리다. 콜드 스타트 지연(실측 8~12초)을 고려해 v2.0.0 예산표(`cli.ts budget --provider agy --grade <S|L0..L4>`)는 권장 하한을 60초 이상으로 둔다.
+  - 만료는 exit 3, `result.status: ERROR`, `finished_reason: print_timeout`이다. 실행기는 이를 `budget_exhausted`(열린 체크포인트)로 두고 같은 conversation으로 재개한다(`cli.ts resume --budget-override`로 증액 가능).
   - 실행기의 `attempt_timeout_seconds`가 먼저 끝나면 프로세스 그룹을 끊는 종료 실패(`timeout`)다. 그래서 `--print-timeout`을 그보다 짧게 둔다. 호스트도 시간을 따로 추적한다.
   - Claude `--max-turns`를 agy에 넘기지 않는다. agy `-p`는 print다(Codex `-p`는 profile).
 - stream-json 해석
