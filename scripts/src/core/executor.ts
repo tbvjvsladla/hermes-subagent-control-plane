@@ -959,7 +959,10 @@ async function runSingleAttempt(
       if (boundaryFailure === null || adapter.kind !== 'codex') {
         throw err;
       }
-      observationErrors.push(err instanceof Error ? err.message : String(err));
+      const finalArtifactName = path.basename(finalFile);
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      const message = errorMessage.replaceAll(finalFile, finalArtifactName);
+      observationErrors.push(message.includes(finalArtifactName) ? message : `${message} (${finalArtifactName})`);
       // An empty path skips Codex's optional final file and lets it parse the captured events.
       obs = adapter.observeAttempt(stdoutText, stderrText, exitCode, '', job.native_session_id);
     }
