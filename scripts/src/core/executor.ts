@@ -80,6 +80,7 @@ interface AttemptEntry {
   readonly native_active_ms: number;
   readonly burst: number;
   readonly answer_turn?: number;
+  readonly native_write_error?: string;
 }
 
 interface JobData {
@@ -948,14 +949,25 @@ async function runSingleAttempt(
   }
 
   let obs: NativeObservation;
+  const observationErrors: string[] = [];
   try {
     const stdoutText = fs.readFileSync(stdoutPath, 'utf8');
     const stderrText = fs.readFileSync(stderrPath, 'utf8');
-    obs = adapter.observeAttempt(stdoutText, stderrText, exitCode, finalFile, job.native_session_id);
+    try {
+      obs = adapter.observeAttempt(stdoutText, stderrText, exitCode, finalFile, job.native_session_id);
+    } catch (err: unknown) {
+      if (boundaryFailure === null || adapter.kind !== 'codex') {
+        throw err;
+      }
+      observationErrors.push(err instanceof Error ? err.message : String(err));
+      // An empty path skips Codex's optional final file and lets it parse the captured events.
+      obs = adapter.observeAttempt(stdoutText, stderrText, exitCode, '', job.native_session_id);
+    }
   } catch (err: unknown) {
     if (boundaryFailure === null) {
       throw err;
     }
+    observationErrors.push(err instanceof Error ? err.message : String(err));
     obs = {
       outcome: 'invalid_events',
       sessionId: null,
@@ -964,7 +976,7 @@ async function runSingleAttempt(
       childModels: [],
       permissionDenials: null,
       softDenyNotices: [],
-      errors: [err instanceof Error ? err.message : String(err)],
+      errors: [],
       finalText: null,
       finishedReason: null,
       rawUsage: null,
@@ -1013,22 +1025,32 @@ async function runSingleAttempt(
   }
 
   if (answerTurn !== null && resultState !== 'capacity') {
-    job.answers_delivered += 1;
+    if (boundaryFailure === null || obs.outcome !== 'capacity') {
+      job.answers_delivered += 1;
+    }
     job.pending_answer_turn = null;
   }
 
-  saveAtomicJson(path.join(attemptDir, 'native.json'), {
-    outcome: obs.outcome,
-    classified_state: resultState,
-    session_id: obs.sessionId,
-    primary_models: obs.primaryModels,
-    permission_denials: obs.permissionDenials,
-    soft_deny_notices: obs.softDenyNotices,
-    errors: obs.errors,
-    finished_reason: obs.finishedReason,
-    question: questionInfo,
-    usage: obs.rawUsage,
-  });
+  let nativeWriteError: string | undefined;
+  try {
+    saveAtomicJson(path.join(attemptDir, 'native.json'), {
+      outcome: obs.outcome,
+      classified_state: resultState,
+      session_id: obs.sessionId,
+      primary_models: obs.primaryModels,
+      permission_denials: obs.permissionDenials,
+      soft_deny_notices: obs.softDenyNotices,
+      errors: [...obs.errors, ...observationErrors],
+      finished_reason: obs.finishedReason,
+      question: questionInfo,
+      usage: obs.rawUsage,
+    });
+  } catch (err: unknown) {
+    if (boundaryFailure === null) {
+      throw err;
+    }
+    nativeWriteError = err instanceof Error ? err.message : String(err);
+  }
 
   job.attempts.push({
     n: attemptNo,
@@ -1042,6 +1064,7 @@ async function runSingleAttempt(
     native_active_ms: activeMs,
     burst: burstNumber,
     ...(answerTurn !== null ? { answer_turn: answerTurn } : {}),
+    ...(nativeWriteError !== undefined ? { native_write_error: nativeWriteError } : {}),
   });
 
   return { result: resultState, activeMs };

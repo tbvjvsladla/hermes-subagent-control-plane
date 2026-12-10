@@ -103,7 +103,9 @@ Claude 계열의 미지정 model/effort는 **명시적인 null**로 둔다. 그 
 - 바뀐 경로는 두 트리의 `git diff-tree -r --no-renames --name-only`다. 이동은 옛 경로와 새 경로 둘 다로 잡힌다. 경계 밖 경로가 있거나 HEAD가 움직였으면 attempt 결과는 `boundary_violation`(종료 실패)이다. 바뀐 것을 되돌리지 않는다.
 - 경계 판정이 끝나면 `boundary.json`에 바뀐 경로, 경계 밖 경로, HEAD 이동, 전후 ID, 판정 시점에 워커의 프로세스 그룹이 남아 있었는지(`process_group_alive`)를 기록한다. 위반 상태에서 Git이 diff를 반환하면 `boundary.diff`(`git diff-tree -p --binary`)도 남긴다. `process_group_alive`는 근거일 뿐이며, 판정 뒤에 남은 프로세스가 쓴 것은 보지 못한다.
 - 종료 뒤 Git 상태를 읽지 못하면 `boundary_unverified`(종료 실패)로 닫고, `boundary.json`에 실패 원인을 기록한다. 기준선을 읽지 못하면 아무것도 기동하지 않는다(`launch_failed`, `exit.json`의 `boundary_baseline_failed`).
-- `boundary_violation`과 `boundary_unverified`는 종료 코드 1과 receipt `FAIL`로 닫힌다. 질문 중계·재개·capacity 재시도는 차단된다. 원시 stdout·stderr와 이미 생성된 최종 응답 파일을 보존한다. `native.json`에 어댑터의 `outcome`과 최종 `classified_state`를 따로 기록하고, receipt에는 관측된 세션·모델·누적 거부 수를 반영한다. 워커에 전달된 질문 답변은 해당 attempt에 연결한다.
+- `boundary_violation`과 `boundary_unverified`는 종료 코드 1과 receipt `FAIL`로 닫힌다. 질문 중계·재개·capacity 재시도는 차단된다. 원시 stdout·stderr와 이미 생성된 최종 응답 파일을 보존한다. `native.json`에는 native 결과와 최종 판정을 따로 기록한다. v2의 필드는 `outcome`과 `classified_state`이고, v1의 필드는 `native_outcome`과 `result_state`다. Receipt에는 관측된 세션·모델·누적 거부 수를 반영한다.
+- v2에서 경계 실패와 Codex 최종 응답 파일 읽기 오류가 겹치면, 확보한 이벤트를 최종 응답 파일 없이 다시 해석하고 그 읽기 오류를 `native.json`의 `errors`에 함께 남긴다. 경계 실패 뒤 `native.json` 쓰기가 실패하면 `job.json`의 해당 `attempts` 항목에 `native_write_error`를 남기고 종료 판정과 receipt `FAIL`을 저장한다.
+- 답변을 실은 attempt에는 `answer_turn`을 기록한다. v2에서 native `capacity`가 경계 실패와 겹치면 고정 답변은 `answers_recorded`에만 포함한다.
 - 한계: Git이 무시하는 경로의 쓰기와 HEAD 밖 ref의 변경은 보지 못한다. workspace가 지휘 프로젝트 자신이면 그 프로젝트가 무시하는 임시 폴더·과업 문서·캠페인 기록이 여기에 든다. 워커 프롬프트에 과업 문서·캠페인 파일을 만들지 말라고 적는다.
 
 ## 상태와 근거
@@ -131,7 +133,7 @@ Codex capacity는 exit1·turn.failed·turn.completed 없음·모든 구조화 �
   - 고정은 임시 파일 뒤 배타적 링크로 원자적으로 한다. 고정 뒤 기록 전에 끊겨 같은 파일이 이미 있으면, 같은 내용은 채택하고 다른 내용이나 읽을 수 없는 파일은 거부한다. 덮어쓰지 않는다.
   - 재시도는 같은 답 파일을 그대로 다시 쓴다. 다른 답이 꼭 필요하면 `receipt --close-open`으로 job을 닫고 새 job으로 간다.
   - 질문 직후 답의 첫 전달은 대기 없이 기동한다. capacity로 실패한 뒤의 재전송은 일반 capacity backoff를 따른다.
-- 그 답을 실은 attempt가 capacity로 실패하면 답은 대기로 남는다. 그 뒤 `--answer` 없이 재개하면 원문을 다시 보낸다. 이때 `status`에는 `answer_recorded: true`가 나온다.
+- 그 답을 실은 attempt가 capacity로 끝나고 재개 가능한 상태로 남으면 답도 대기로 남는다. 그 뒤 `--answer` 없이 재개하면 원문을 다시 보낸다. 이때 `status`에는 `answer_recorded: true`가 나온다.
 - 이미 답이 기록됐거나 답이 필요 없는 상태에 `--answer`를 주면 거부한다.
 
 **receipt note.** `answers_recorded`(고정된 답 수)와 `answers_delivered`(native turn에 실제로 실린 답 수)를 따로 적는다. 종료까지 간 attempt가 하나라도 있으면 기동 실패로 끝난 job도 NOT_RUN이 아니라 FAIL이다.

@@ -76,8 +76,11 @@ function postAttemptGitFailureEnv(dir: string, failure: 'nonzero' | 'timeout'): 
   return { ...process.env, PATH: `${dir}${path.delimiter}${process.env.PATH ?? ''}`, WAC_TEST_POST_ATTEMPT_MARKER: marker };
 }
 
-function runFailingBoundaryCli(jobDir: string, request: string, env: NodeJS.ProcessEnv): void {
-  const result = spawnSync(process.execPath, [CLI_TS, 'run', jobDir, '--request', request], {
+function runFailingBoundaryCli(jobDir: string, request: string, env: NodeJS.ProcessEnv, answer?: string): void {
+  const args = answer === undefined
+    ? ['run', jobDir, '--request', request]
+    : ['resume', jobDir, '--request', request, '--answer', answer];
+  const result = spawnSync(process.execPath, [CLI_TS, ...args], {
     encoding: 'utf8',
     env,
     timeout: 75_000,
@@ -420,27 +423,33 @@ test('T8: Codex retries exact capacity within the write boundary; Claude never a
   try {
     const ws = makeGitRepo(path.join(tmp, 'ws'));
     const tid = '44444444-4444-4444-8444-444444444444';
+    const capacityMessage = 'Selected model is at capacity. Please try a different model.';
+    const workerQuestion = { worker_status: 'input-required', question: { id: 'q1', prompt: 'Continue?', blocking: true } };
     const promptFile = path.join(tmp, 'prompt.txt');
     fs.writeFileSync(promptFile, 'Capacity test', 'utf8');
 
-    const fakeCodex = writeExecutableScript(
-      path.join(tmp, 'fake-codex'),
+    const writeCodex = (name: string, askFirst: boolean): string => writeExecutableScript(
+      path.join(tmp, name),
       `
       const fs = require('node:fs');
       const args = process.argv.slice(2);
       const isResume = args[1] === 'resume';
+      const askFirst = ${askFirst};
       console.log(JSON.stringify({ type: 'thread.started', thread_id: ${JSON.stringify(tid)}, model: 'gpt-6.2-sol' }));
-      if (!isResume) {
-        console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'Selected model is at capacity. Please try a different model.' } }));
+      if (askFirst ? isResume : !isResume) {
+        console.log(JSON.stringify({ type: 'turn.failed', error: { message: ${JSON.stringify(capacityMessage)} } }));
+        if (askFirst) fs.writeFileSync('protected/keep.txt', 'after capacity');
         const marker = process.env.WAC_TEST_POST_ATTEMPT_MARKER;
         if (marker !== undefined) fs.writeFileSync(marker, 'ended');
         if (process.env.WAC_TEST_INVALID_FINAL_FILE === '1') fs.mkdirSync(args[args.indexOf('-o') + 1]);
         process.exit(1);
       }
-      console.log(JSON.stringify({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: 'RECOVERED' } }));
+      const text = askFirst ? ${JSON.stringify(JSON.stringify(workerQuestion))} : 'RECOVERED';
+      console.log(JSON.stringify({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text } }));
       console.log(JSON.stringify({ type: 'turn.completed' }));
       `,
     );
+    const fakeCodex = writeCodex('fake-codex', false);
     const reqCodex = path.join(tmp, 'req-codex.json');
     const codexRequest: ExecutorRequest = {
       schema: 'task-executor-request/2',
@@ -476,13 +485,49 @@ test('T8: Codex retries exact capacity within the write boundary; Claude never a
     const unreadableJob = path.join(tmp, 'job-codex-unreadable-final');
     const unreadableEnv = postAttemptGitFailureEnv(path.join(tmp, 'git-failure-unreadable-final'), 'nonzero');
     runFailingBoundaryCli(unreadableJob, reqCodex, { ...unreadableEnv, WAC_TEST_INVALID_FINAL_FILE: '1' });
-    await assertBoundaryBlocked(unreadableJob, reqCodex, 'boundary_unverified', 1);
+    const unreadableReceipt = await assertBoundaryBlocked(unreadableJob, reqCodex, 'boundary_unverified', 1);
+    assert.equal(unreadableReceipt['native_session_id'], tid);
+    const unreadableObserved = unreadableReceipt['observed'];
+    assert.ok(isRecord(unreadableObserved));
+    assert.deepEqual(unreadableObserved['models'], ['gpt-6.2-sol']);
     const unreadableNative = readFixtureJson(path.join(unreadableJob, 'attempts', 'attempt-0001', 'native.json'));
     assert.equal(unreadableNative['classified_state'], 'boundary_unverified');
-    assert.equal(unreadableNative['outcome'], 'invalid_events');
+    assert.equal(unreadableNative['outcome'], 'capacity');
+    assert.equal(unreadableNative['session_id'], tid);
+    assert.deepEqual(unreadableNative['primary_models'], ['gpt-6.2-sol']);
     const errors = unreadableNative['errors'];
-    assert.ok(Array.isArray(errors) && typeof errors[0] === 'string');
-    assert.match(errors[0], /EISDIR/);
+    assert.ok(Array.isArray(errors) && typeof errors[1] === 'string');
+    assert.equal(errors[0], capacityMessage);
+    assert.match(errors[1], /EISDIR.*final\.txt/);
+
+    const questionReq = path.join(tmp, 'req-codex-question.json');
+    const questionWorker = writeCodex('question-codex', true);
+    fs.writeFileSync(questionReq, JSON.stringify({ ...codexRequest, provider: { kind: 'codex', executable: questionWorker } }), 'utf8');
+    const questionJob = path.join(tmp, 'job-codex-question');
+    const questionResult = await runJob(questionJob, questionReq);
+    assert.equal(questionResult.code, 75);
+    assert.equal(questionResult.body['state'], 'input_required');
+    const answerPath = path.join(tmp, 'answer-codex.json');
+    const answer = {
+      question_id: workerQuestion.question.id,
+      question: workerQuestion.question.prompt,
+      answer: 'Continue',
+      answered_utc: '2026-12-02T07:00:00Z',
+      source: 'user',
+    };
+    fs.writeFileSync(answerPath, JSON.stringify(answer), 'utf8');
+    const resumeResult = await resumeJob(questionJob, questionReq, answerPath, null);
+    assert.equal(resumeResult.code, 1);
+    const answerReceipt = await assertBoundaryBlocked(questionJob, questionReq, 'boundary_violation', 2);
+    assert.equal(answerReceipt['answers_recorded'], 1);
+    assert.equal(answerReceipt['answers_delivered'], 0);
+    assert.deepEqual(readFixtureJson(path.join(questionJob, 'turns', '0001', 'answer.json')), answer);
+    const answerAttempts = readFixtureJson(path.join(questionJob, 'job.json'))['attempts'];
+    assert.ok(Array.isArray(answerAttempts) && isRecord(answerAttempts[1]));
+    assert.equal(answerAttempts[1]['answer_turn'], 1);
+    const answerNative = readFixtureJson(path.join(questionJob, 'attempts', 'attempt-0002', 'native.json'));
+    assert.equal(answerNative['outcome'], 'capacity');
+    assert.equal(answerNative['classified_state'], 'boundary_violation');
 
     // Claude reporting a capacity-like string must fail immediately (1 attempt, never retried).
     const fakeClaude = writeExecutableScript(
@@ -631,6 +676,32 @@ test('T9: resumed answers are recorded even when the worker violates the write b
     assert.deepEqual(native['primary_models'], [model]);
     assert.deepEqual(native['permission_denials'], [{ tool: denial.tool_name, parameters: denial.tool_input, message: denial.message }]);
     assert.equal(native['question'], null);
+
+    const writeFailureWorkspace = makeGitRepo(path.join(tmp, 'ws-native-write'));
+    const writeFailureReq = path.join(tmp, 'req-native-write.json');
+    fs.writeFileSync(writeFailureReq, JSON.stringify({
+      ...request,
+      workspace: writeFailureWorkspace,
+      provider: { ...request.provider, executable: badClaude },
+    }), 'utf8');
+    const writeFailureJob = path.join(tmp, 'job-native-write');
+    const writeFailureStart = await runJob(writeFailureJob, writeFailureReq);
+    assert.equal(writeFailureStart.code, 75);
+    assert.equal(writeFailureStart.body['state'], 'input_required');
+    const writeFailureAttempt = path.join(writeFailureJob, 'attempts', 'attempt-0002');
+    fs.mkdirSync(path.join(writeFailureAttempt, 'native.json'), { recursive: true });
+    runFailingBoundaryCli(writeFailureJob, writeFailureReq, process.env, ansFile);
+    const writeFailureReceipt = await assertBoundaryBlocked(writeFailureJob, writeFailureReq, 'boundary_violation', 2);
+    assert.equal(writeFailureReceipt['native_session_id'], sid);
+    assert.equal(writeFailureReceipt['answers_recorded'], 1);
+    assert.equal(writeFailureReceipt['answers_delivered'], 1);
+    const writeFailureAttempts = readFixtureJson(path.join(writeFailureJob, 'job.json'))['attempts'];
+    assert.ok(Array.isArray(writeFailureAttempts) && isRecord(writeFailureAttempts[1]));
+    assert.equal(writeFailureAttempts[1]['answer_turn'], 1);
+    assert.equal(writeFailureAttempts[1]['state'], 'boundary_violation');
+    const writeError = writeFailureAttempts[1]['native_write_error'];
+    assert.ok(typeof writeError === 'string');
+    assert.match(writeError, /EISDIR.*native\.json/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
