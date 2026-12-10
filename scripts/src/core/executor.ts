@@ -916,7 +916,7 @@ async function runSingleAttempt(
     return { result: 'launch_failed', activeMs };
   }
 
-  // Write boundary check ALWAYS takes precedence over native outcomes.
+  let boundaryFailure: 'boundary_violation' | 'boundary_unverified' | null = null;
   if (job.write_boundary !== null && beforeBoundary !== null) {
     try {
       const afterBoundary = captureBoundarySnapshot(norm.workspaceReal);
@@ -936,44 +936,40 @@ async function runSingleAttempt(
         fs.writeFileSync(path.join(attemptDir, 'boundary.diff'), judgment.diff, 'utf8');
       }
       if (!judgment.ok) {
-        job.attempts.push({
-          n: attemptNo,
-          mode,
-          argv: [norm.request.provider.executable, ...renderedArgv],
-          cwd: norm.workspaceReal,
-          state: 'boundary_violation',
-          pid,
-          exit_code: exitCode,
-          signal: exitSignal,
-          native_active_ms: activeMs,
-          burst: burstNumber,
-        });
-        return { result: 'boundary_violation', activeMs };
+        boundaryFailure = 'boundary_violation';
       }
     } catch (err: unknown) {
       saveAtomicJson(path.join(attemptDir, 'boundary.json'), {
         ok: false,
         error: err instanceof Error ? err.message : String(err),
       });
-      job.attempts.push({
-        n: attemptNo,
-        mode,
-        argv: [norm.request.provider.executable, ...renderedArgv],
-        cwd: norm.workspaceReal,
-        state: 'boundary_unverified',
-        pid,
-        exit_code: exitCode,
-        signal: exitSignal,
-        native_active_ms: activeMs,
-        burst: burstNumber,
-      });
-      return { result: 'boundary_unverified', activeMs };
+      boundaryFailure = 'boundary_unverified';
     }
   }
 
-  const stdoutText = fs.readFileSync(stdoutPath, 'utf8');
-  const stderrText = fs.readFileSync(stderrPath, 'utf8');
-  const obs: NativeObservation = adapter.observeAttempt(stdoutText, stderrText, exitCode, finalFile, job.native_session_id);
+  let obs: NativeObservation;
+  try {
+    const stdoutText = fs.readFileSync(stdoutPath, 'utf8');
+    const stderrText = fs.readFileSync(stderrPath, 'utf8');
+    obs = adapter.observeAttempt(stdoutText, stderrText, exitCode, finalFile, job.native_session_id);
+  } catch (err: unknown) {
+    if (boundaryFailure === null) {
+      throw err;
+    }
+    obs = {
+      outcome: 'invalid_events',
+      sessionId: null,
+      primaryModels: [],
+      usageModels: [],
+      childModels: [],
+      permissionDenials: null,
+      softDenyNotices: [],
+      errors: [err instanceof Error ? err.message : String(err)],
+      finalText: null,
+      finishedReason: null,
+      rawUsage: null,
+    };
+  }
 
   if (obs.sessionId !== null && job.native_session_id === null) {
     job.native_session_id = obs.sessionId;
@@ -993,7 +989,10 @@ async function runSingleAttempt(
   let resultState: string = obs.outcome;
   let questionInfo: Record<string, unknown> | null = null;
 
-  if (timedOut) {
+  if (boundaryFailure !== null) {
+    resultState = boundaryFailure;
+    job.pending_question = null;
+  } else if (timedOut) {
     // If native_session_id is known, convert timeout into a resumable timeout_checkpoint (exit 75).
     resultState = job.native_session_id !== null ? 'timeout_checkpoint' : 'timeout';
   } else if (

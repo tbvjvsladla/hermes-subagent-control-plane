@@ -101,9 +101,9 @@ Claude 계열의 미지정 model/effort는 **명시적인 null**로 둔다. 그 
   - 실제 인덱스의 사본(`GIT_INDEX_FILE`)으로 `git add -A` 뒤 `git write-tree`한 작업 트리의 트리 ID. 무시되지 않은 미추적 파일까지 담는다.
 - 실제 인덱스·ref·작업 트리는 쓰지 않는다. Git은 저장소의 객체 DB에 객체만 더한다. 해시 manifest를 만들지 않는다.
 - 바뀐 경로는 두 트리의 `git diff-tree -r --no-renames --name-only`다. 이동은 옛 경로와 새 경로 둘 다로 잡힌다. 경계 밖 경로가 있거나 HEAD가 움직였으면 attempt 결과는 `boundary_violation`(종료 실패)이다. 바뀐 것을 되돌리지 않는다.
-- `boundary.json`은 늘 남는다. 바뀐 경로, 경계 밖 경로, HEAD 이동, 전후 ID, 판정 시점에 워커의 프로세스 그룹이 남아 있었는지(`process_group_alive`)를 담는다. 위반이면 `boundary.diff`(`git diff-tree -p --binary`)도 남는다. `process_group_alive`는 근거일 뿐이며, 판정 뒤에 남은 프로세스가 쓴 것은 보지 못한다.
-- 종료 뒤 Git 상태를 읽지 못하면 `boundary_unverified`(종료 실패)다. 기준선을 읽지 못하면 아무것도 기동하지 않는다(`launch_failed`, `exit.json`의 `boundary_baseline_failed`).
-- 경계 결과는 다른 결과보다 앞선다. `native_success`·`input_required`보다 앞서고, capacity 재시도나 budget checkpoint 재개로 이어지지 않는다.
+- 경계 판정이 끝나면 `boundary.json`에 바뀐 경로, 경계 밖 경로, HEAD 이동, 전후 ID, 판정 시점에 워커의 프로세스 그룹이 남아 있었는지(`process_group_alive`)를 기록한다. 위반 상태에서 Git이 diff를 반환하면 `boundary.diff`(`git diff-tree -p --binary`)도 남긴다. `process_group_alive`는 근거일 뿐이며, 판정 뒤에 남은 프로세스가 쓴 것은 보지 못한다.
+- 종료 뒤 Git 상태를 읽지 못하면 `boundary_unverified`(종료 실패)로 닫고, `boundary.json`에 실패 원인을 기록한다. 기준선을 읽지 못하면 아무것도 기동하지 않는다(`launch_failed`, `exit.json`의 `boundary_baseline_failed`).
+- `boundary_violation`과 `boundary_unverified`는 종료 코드 1과 receipt `FAIL`로 닫힌다. 질문 중계·재개·capacity 재시도는 차단된다. 원시 stdout·stderr와 이미 생성된 최종 응답 파일을 보존한다. `native.json`에 어댑터의 `outcome`과 최종 `classified_state`를 따로 기록하고, receipt에는 관측된 세션·모델·누적 거부 수를 반영한다. 워커에 전달된 질문 답변은 해당 attempt에 연결한다.
 - 한계: Git이 무시하는 경로의 쓰기와 HEAD 밖 ref의 변경은 보지 못한다. workspace가 지휘 프로젝트 자신이면 그 프로젝트가 무시하는 임시 폴더·과업 문서·캠페인 기록이 여기에 든다. 워커 프롬프트에 과업 문서·캠페인 파일을 만들지 말라고 적는다.
 
 ## 상태와 근거

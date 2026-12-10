@@ -3,18 +3,20 @@
  */
 
 import * as assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { isRecord } from '../src/adapters/common.ts';
 import { getAdapter, listAdapters } from '../src/adapters/registry.ts';
 import { runDiscovery } from '../src/core/discover.ts';
 import { receiptJob, resumeJob, runJob, statusJob } from '../src/core/executor.ts';
 import { allocateBudget, PROVIDER_BUDGET_FLOORS, scaleBudgetForReinvocation } from '../src/core/grades.ts';
 import { evaluateContinuationGuidance } from '../src/core/guardrail.ts';
+import type { ExecutorRequest } from '../src/core/types.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPTS_DIR = path.resolve(HERE, '..');
@@ -45,6 +47,64 @@ function makeGitRepo(dir: string): string {
 function writeExecutableScript(filePath: string, body: string): string {
   fs.writeFileSync(filePath, `#!/usr/bin/env node\n${body}\n`, { mode: 0o755 });
   return filePath;
+}
+
+function readFixtureJson(filePath: string): Record<string, unknown> {
+  const data: unknown = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  assert.ok(isRecord(data));
+  return data;
+}
+
+function postAttemptGitFailureEnv(dir: string, failure: 'nonzero' | 'timeout'): NodeJS.ProcessEnv {
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  fs.mkdirSync(dir);
+  const marker = path.join(dir, 'worker-ended');
+  writeExecutableScript(path.join(dir, 'git'), `
+    const fs = require('node:fs');
+    const { spawnSync } = require('node:child_process');
+    const args = process.argv.slice(2);
+    if (args[3] === 'status' && fs.existsSync(${JSON.stringify(marker)})) {
+      ${failure === 'timeout'
+        ? "require('node:timers/promises').setTimeout(60_000);"
+        : "console.error('fixture post-attempt status failure'); process.exitCode = 42;"}
+    } else {
+      const git = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });
+      if (git.error) throw git.error;
+      process.exitCode = git.status ?? 1;
+    }
+  `);
+  return { ...process.env, PATH: `${dir}${path.delimiter}${process.env.PATH ?? ''}`, WAC_TEST_POST_ATTEMPT_MARKER: marker };
+}
+
+function runFailingBoundaryCli(jobDir: string, request: string, env: NodeJS.ProcessEnv): void {
+  const result = spawnSync(process.execPath, [CLI_TS, 'run', jobDir, '--request', request], {
+    encoding: 'utf8',
+    env,
+    timeout: 75_000,
+  });
+  if (result.error) {
+    throw result.error;
+  }
+  assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+}
+
+async function assertBoundaryBlocked(jobDir: string, request: string, state: string, attempts: number): Promise<Record<string, unknown>> {
+  const status = statusJob(jobDir).body;
+  assert.equal(status['state'], state);
+  assert.equal(status['pending_question'], null);
+  assert.equal(status['answer_recorded'], false);
+  const guidance = status['continuation_guidance'];
+  assert.ok(isRecord(guidance));
+  assert.equal(guidance['needsReinvocation'], false);
+  assert.equal(guidance['reason'], 'terminal_failure');
+  const receipt = readFixtureJson(path.join(jobDir, 'receipt.json'));
+  assert.equal(receipt['status'], 'FAIL');
+  assert.equal(receipt['state'], state);
+  const resume = await resumeJob(jobDir, request, null, null);
+  assert.equal(resume.code, 3);
+  assert.equal(resume.body['state'], state);
+  assert.equal(statusJob(jobDir).body['attempts'], attempts);
+  return receipt;
 }
 
 test('T1: adapter registry exposes all 3 harnesses with honest capabilities', () => {
@@ -355,7 +415,7 @@ test('T7: timeout with observed session becomes resumable timeout_checkpoint and
   }
 });
 
-test('T8: Codex retries exact capacity; AGY and Claude never auto-retry errors as capacity', async () => {
+test('T8: Codex retries exact capacity within the write boundary; Claude never auto-retries capacity-like errors', async () => {
   const tmp = makeTempDir('wac-v2-cap-');
   try {
     const ws = makeGitRepo(path.join(tmp, 'ws'));
@@ -366,11 +426,15 @@ test('T8: Codex retries exact capacity; AGY and Claude never auto-retry errors a
     const fakeCodex = writeExecutableScript(
       path.join(tmp, 'fake-codex'),
       `
+      const fs = require('node:fs');
       const args = process.argv.slice(2);
       const isResume = args[1] === 'resume';
-      console.log(JSON.stringify({ type: 'thread.started', thread_id: ${JSON.stringify(tid)} }));
+      console.log(JSON.stringify({ type: 'thread.started', thread_id: ${JSON.stringify(tid)}, model: 'gpt-6.2-sol' }));
       if (!isResume) {
         console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'Selected model is at capacity. Please try a different model.' } }));
+        const marker = process.env.WAC_TEST_POST_ATTEMPT_MARKER;
+        if (marker !== undefined) fs.writeFileSync(marker, 'ended');
+        if (process.env.WAC_TEST_INVALID_FINAL_FILE === '1') fs.mkdirSync(args[args.indexOf('-o') + 1]);
         process.exit(1);
       }
       console.log(JSON.stringify({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: 'RECOVERED' } }));
@@ -378,26 +442,47 @@ test('T8: Codex retries exact capacity; AGY and Claude never auto-retry errors a
       `,
     );
     const reqCodex = path.join(tmp, 'req-codex.json');
-    fs.writeFileSync(
-      reqCodex,
-      JSON.stringify({
-        schema: 'task-executor-request/2',
-        request_identity: { attempt_id: 'cap-codex' },
-        comparison_key: 'cap-codex',
-        executor_id: 'native-executor',
-        evidence_mode: 'fixture',
-        workspace: ws,
-        prompt_file: promptFile,
-        provider: { kind: 'codex', executable: fakeCodex },
-        profile: { main_profile_id: 'c', sub_profile_id: 'c', cli: 'codex', model: 'gpt-6.2-sol', effort: 'low', expected_primary_models: null },
-        budget: { attempt_timeout_seconds: 10, additional_capacity_attempts: 1, backoff_seconds: 0, burst_seconds: 30 },
-      }),
-      'utf8',
-    );
+    const codexRequest: ExecutorRequest = {
+      schema: 'task-executor-request/2',
+      request_identity: { attempt_id: 'cap-codex' },
+      comparison_key: 'cap-codex',
+      executor_id: 'native-executor',
+      evidence_mode: 'fixture',
+      workspace: ws,
+      prompt_file: promptFile,
+      provider: { kind: 'codex', executable: fakeCodex },
+      profile: { main_profile_id: 'c', sub_profile_id: 'c', cli: 'codex', model: 'gpt-6.2-sol', effort: 'low', expected_primary_models: null },
+      budget: { attempt_timeout_seconds: 10, additional_capacity_attempts: 1, backoff_seconds: 0, burst_seconds: 30 },
+      write_boundary: ['allowed'],
+    };
+    fs.writeFileSync(reqCodex, JSON.stringify(codexRequest), 'utf8');
     const rCodex = await runJob(path.join(tmp, 'job-codex'), reqCodex);
     assert.equal(rCodex.code, 0);
     const stCodex = statusJob(path.join(tmp, 'job-codex'));
     assert.equal(stCodex.body['attempts'], 2);
+
+    const blockedJob = path.join(tmp, 'job-codex-boundary');
+    const gitEnv = postAttemptGitFailureEnv(path.join(tmp, 'git-failure'), 'nonzero');
+    runFailingBoundaryCli(blockedJob, reqCodex, gitEnv);
+    const blockedReceipt = await assertBoundaryBlocked(blockedJob, reqCodex, 'boundary_unverified', 1);
+    assert.equal(blockedReceipt['native_session_id'], tid);
+    assert.equal(blockedReceipt['permission_denials_total'], null);
+    const native = readFixtureJson(path.join(blockedJob, 'attempts', 'attempt-0001', 'native.json'));
+    assert.equal(native['outcome'], 'capacity');
+    assert.equal(native['classified_state'], 'boundary_unverified');
+    assert.deepEqual(native['primary_models'], ['gpt-6.2-sol']);
+    assert.equal(native['permission_denials'], null);
+
+    const unreadableJob = path.join(tmp, 'job-codex-unreadable-final');
+    const unreadableEnv = postAttemptGitFailureEnv(path.join(tmp, 'git-failure-unreadable-final'), 'nonzero');
+    runFailingBoundaryCli(unreadableJob, reqCodex, { ...unreadableEnv, WAC_TEST_INVALID_FINAL_FILE: '1' });
+    await assertBoundaryBlocked(unreadableJob, reqCodex, 'boundary_unverified', 1);
+    const unreadableNative = readFixtureJson(path.join(unreadableJob, 'attempts', 'attempt-0001', 'native.json'));
+    assert.equal(unreadableNative['classified_state'], 'boundary_unverified');
+    assert.equal(unreadableNative['outcome'], 'invalid_events');
+    const errors = unreadableNative['errors'];
+    assert.ok(Array.isArray(errors) && typeof errors[0] === 'string');
+    assert.match(errors[0], /EISDIR/);
 
     // Claude reporting a capacity-like string must fail immediately (1 attempt, never retried).
     const fakeClaude = writeExecutableScript(
@@ -437,16 +522,18 @@ test('T8: Codex retries exact capacity; AGY and Claude never auto-retry errors a
   }
 });
 
-test('T9: worker question relay (input_required -> resume --answer) and write_boundary violation precedence', async () => {
+test('T9: resumed answers are recorded even when the worker violates the write boundary', async () => {
   const tmp = makeTempDir('wac-v2-qb-');
   try {
     const ws = makeGitRepo(path.join(tmp, 'ws'));
     const sid = '66666666-6666-4666-8666-666666666666';
+    const model = 'fixture-sonnet';
+    const denial = { tool_name: 'Write', tool_input: { file_path: 'denied.txt' }, message: 'fixture policy denied write' };
     const promptFile = path.join(tmp, 'prompt.txt');
     fs.writeFileSync(promptFile, 'Ask then write', 'utf8');
 
-    const fakeClaude = writeExecutableScript(
-      path.join(tmp, 'fake-claude'),
+    const writeClaude = (name: string, violate: boolean): string => writeExecutableScript(
+      path.join(tmp, name),
       `
       const fs = require('node:fs');
       const args = process.argv.slice(2);
@@ -455,35 +542,34 @@ test('T9: worker question relay (input_required -> resume --answer) and write_bo
       if (!isResume) {
         console.log(JSON.stringify({ type: 'result', session_id: ${JSON.stringify(sid)}, subtype: 'success', is_error: false, result: '{"worker_status": "input-required", "question": {"id": "q1", "prompt": "Pick A or B", "blocking": true}}' }));
       } else {
-        fs.writeFileSync('allowed/note.txt', stdin.includes('Pick B') ? 'B\\n' : 'OTHER\\n');
-        console.log(JSON.stringify({ type: 'result', session_id: ${JSON.stringify(sid)}, subtype: 'success', is_error: false, result: 'DONE' }));
+        fs.writeFileSync(${JSON.stringify(violate ? 'protected/keep.txt' : 'allowed/note.txt')}, stdin.includes('Pick B') ? 'B\\n' : 'OTHER\\n');
+        console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: ${JSON.stringify(sid)}, model: ${JSON.stringify(model)} }));
+        console.log(JSON.stringify({ type: 'result', session_id: ${JSON.stringify(sid)}, subtype: 'success', is_error: false, permission_denials: ${JSON.stringify(violate ? [denial] : [])}, result: ${JSON.stringify(violate ? 'BOUNDARY_REPLY_AFTER_ANSWER\n{"worker_status":"input-required","question":{"id":"q2","prompt":"Ask again?","blocking":true}}' : 'DONE')} }));
       }
       `,
     );
+    const fakeClaude = writeClaude('fake-claude', false);
 
     const reqFile = path.join(tmp, 'req.json');
-    fs.writeFileSync(
-      reqFile,
-      JSON.stringify({
-        schema: 'task-executor-request/2',
-        request_identity: { attempt_id: 'q-test' },
-        comparison_key: 'q-test',
-        executor_id: 'native-executor',
-        evidence_mode: 'fixture',
-        workspace: ws,
-        prompt_file: promptFile,
-        provider: {
-          kind: 'claude',
-          executable: fakeClaude,
-          start_argv: ['-p', '--max-turns', '{max_turns}', '--output-format', 'stream-json'],
-          resume_argv: ['-p', '--resume', '{session_id}', '--max-turns', '{max_turns}', '--output-format', 'stream-json'],
-        },
-        profile: { main_profile_id: 'cl', sub_profile_id: 'cl', cli: 'claude', model: null, effort: null, expected_primary_models: null },
-        budget: { attempt_timeout_seconds: 10, additional_capacity_attempts: 0, backoff_seconds: 1, burst_seconds: 30, max_turns: 6 },
-        write_boundary: ['allowed'],
-      }),
-      'utf8',
-    );
+    const request: ExecutorRequest = {
+      schema: 'task-executor-request/2',
+      request_identity: { attempt_id: 'q-test' },
+      comparison_key: 'q-test',
+      executor_id: 'native-executor',
+      evidence_mode: 'fixture',
+      workspace: ws,
+      prompt_file: promptFile,
+      provider: {
+        kind: 'claude',
+        executable: fakeClaude,
+        start_argv: ['-p', '--max-turns', '{max_turns}', '--output-format', 'stream-json'],
+        resume_argv: ['-p', '--resume', '{session_id}', '--max-turns', '{max_turns}', '--output-format', 'stream-json'],
+      },
+      profile: { main_profile_id: 'cl', sub_profile_id: 'cl', cli: 'claude', model: null, effort: null, expected_primary_models: null },
+      budget: { attempt_timeout_seconds: 10, additional_capacity_attempts: 0, backoff_seconds: 1, burst_seconds: 30, max_turns: 6 },
+      write_boundary: ['allowed'],
+    };
+    fs.writeFileSync(reqFile, JSON.stringify(request), 'utf8');
 
     const jobDir = path.join(tmp, 'job-q');
     const r1 = await runJob(jobDir, reqFile);
@@ -508,22 +594,43 @@ test('T9: worker question relay (input_required -> resume --answer) and write_bo
     const rec = receiptJob(jobDir, null, null);
     assert.equal(rec.code, 0);
 
-    // Boundary violation test.
-    const badClaude = writeExecutableScript(
-      path.join(tmp, 'bad-claude'),
-      `
-      const fs = require('node:fs');
-      fs.writeFileSync('protected/keep.txt', 'violated\\n');
-      console.log(JSON.stringify({ type: 'result', session_id: ${JSON.stringify(sid)}, subtype: 'success', is_error: false, result: 'OK' }));
-      `,
-    );
+    const badClaude = writeClaude('bad-claude', true);
     const reqBad = path.join(tmp, 'req-bad.json');
-    const parsedReq = JSON.parse(fs.readFileSync(reqFile, 'utf8'));
-    parsedReq.provider.executable = badClaude;
-    fs.writeFileSync(reqBad, JSON.stringify(parsedReq), 'utf8');
-    const rBad = await runJob(path.join(tmp, 'job-bad'), reqBad);
+    fs.writeFileSync(reqBad, JSON.stringify({ ...request, provider: { ...request.provider, executable: badClaude } }), 'utf8');
+    const badJob = path.join(tmp, 'job-bad');
+    const question = await runJob(badJob, reqBad);
+    assert.equal(question.code, 75);
+    assert.equal(question.body['state'], 'input_required');
+    const rBad = await resumeJob(badJob, reqBad, ansFile, null);
     assert.equal(rBad.code, 1);
-    assert.equal(rBad.body['state'], 'boundary_violation');
+    const receipt = await assertBoundaryBlocked(badJob, reqBad, 'boundary_violation', 2);
+    assert.equal(receipt['native_session_id'], sid);
+    assert.equal(receipt['permission_denials_total'], 1);
+    const observed = receipt['observed'];
+    assert.ok(isRecord(observed));
+    assert.deepEqual(observed['models'], [model]);
+    assert.equal(receipt['answers_recorded'], 1);
+    assert.equal(receipt['answers_delivered'], 1);
+    assert.deepEqual(readFixtureJson(path.join(badJob, 'turns', '0001', 'answer.json')), readFixtureJson(ansFile));
+    const attempts = readFixtureJson(path.join(badJob, 'job.json'))['attempts'];
+    assert.ok(Array.isArray(attempts) && isRecord(attempts[1]));
+    assert.equal(attempts[1]['answer_turn'], 1);
+    assert.equal(attempts[1]['state'], 'boundary_violation');
+    assert.equal(fs.readFileSync(path.join(ws, 'protected/keep.txt'), 'utf8'), 'B\n');
+
+    const attempt = path.join(badJob, 'attempts', 'attempt-0002');
+    const boundary = readFixtureJson(path.join(attempt, 'boundary.json'));
+    assert.equal(boundary['ok'], false);
+    assert.deepEqual(boundary['outside_paths'], ['protected/keep.txt']);
+    assert.match(fs.readFileSync(path.join(attempt, 'boundary.diff'), 'utf8'), /protected\/keep\.txt/);
+    assert.match(fs.readFileSync(path.join(attempt, 'stdout.log'), 'utf8'), /BOUNDARY_REPLY_AFTER_ANSWER/);
+    const native = readFixtureJson(path.join(attempt, 'native.json'));
+    assert.equal(native['outcome'], 'native_success');
+    assert.equal(native['classified_state'], 'boundary_violation');
+    assert.equal(native['session_id'], sid);
+    assert.deepEqual(native['primary_models'], [model]);
+    assert.deepEqual(native['permission_denials'], [{ tool: denial.tool_name, parameters: denial.tool_input, message: denial.message }]);
+    assert.equal(native['question'], null);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -541,3 +648,93 @@ test('T10: CLI adapters and budget subcommands work end-to-end via node scripts/
   assert.equal(budgetOut['grade'], 'L2');
   assert.equal(budgetOut['printTimeoutSeconds'], 300);
 });
+
+const POST_ATTEMPT_GIT_FAILURES: ReadonlyArray<'nonzero' | 'timeout'> = ['nonzero', 'timeout'];
+for (const failure of POST_ATTEMPT_GIT_FAILURES) {
+  test(`T11: preserves a successful worker's native reply after Git status ${failure}`, async () => {
+    const tmp = makeTempDir('wac-v2-post-boundary-');
+    try {
+      const ws = makeGitRepo(path.join(tmp, 'ws'));
+      const jobDir = path.join(tmp, 'job');
+      const reqFile = path.join(tmp, 'request.json');
+      const promptFile = path.join(tmp, 'prompt.txt');
+      fs.writeFileSync(promptFile, 'Request a decision', 'utf8');
+      const session = '77777777-7777-4777-8777-777777777777';
+      const model = 'fixture-sonnet';
+      const answerRequest = {
+        worker_status: 'input-required',
+        question: { id: 'q1', prompt: 'Pick A or B', blocking: true },
+      };
+      const denial = { tool_name: 'Write', tool_input: { file_path: 'denied.txt' }, message: 'fixture policy denied write' };
+      const stdout = [
+        { type: 'system', subtype: 'init', session_id: session, model },
+        {
+          type: 'result', subtype: 'success', is_error: false, session_id: session, permission_denials: [denial],
+          result: `WORKER_REPLY_WAS_SAVED\n${JSON.stringify(answerRequest)}`,
+        },
+      ].map((event) => `${JSON.stringify(event)}\n`).join('');
+      const stderr = 'fixture worker diagnostic\n';
+      const fakeClaude = writeExecutableScript(path.join(tmp, 'fake-claude'), `
+        const fs = require('node:fs');
+        fs.readFileSync(0, 'utf8');
+        process.stdout.write(${JSON.stringify(stdout)});
+        process.stderr.write(${JSON.stringify(stderr)});
+        fs.writeFileSync(process.env.WAC_TEST_POST_ATTEMPT_MARKER, 'ended');
+      `);
+      const request: ExecutorRequest = {
+        schema: 'task-executor-request/2',
+        request_identity: { attempt_id: 'post-boundary' },
+        comparison_key: 'post-boundary',
+        executor_id: 'native-executor',
+        evidence_mode: 'fixture',
+        workspace: ws,
+        prompt_file: promptFile,
+        provider: {
+          kind: 'claude',
+          executable: fakeClaude,
+          start_argv: ['-p', '--max-turns', '{max_turns}', '--output-format', 'stream-json'],
+          resume_argv: ['-p', '--resume', '{session_id}', '--max-turns', '{max_turns}', '--output-format', 'stream-json'],
+        },
+        profile: { main_profile_id: 'cl', sub_profile_id: 'cl', cli: 'claude', model: null, effort: null, expected_primary_models: [model] },
+        budget: { attempt_timeout_seconds: 10, additional_capacity_attempts: 0, backoff_seconds: 0, burst_seconds: 60, max_turns: 6 },
+        write_boundary: ['allowed'],
+      };
+      fs.writeFileSync(reqFile, JSON.stringify(request), 'utf8');
+      const childEnv = postAttemptGitFailureEnv(path.join(tmp, 'git-failure'), failure);
+      runFailingBoundaryCli(jobDir, reqFile, childEnv);
+
+      const attempt = path.join(jobDir, 'attempts', 'attempt-0001');
+      const exit = readFixtureJson(path.join(attempt, 'exit.json'));
+      assert.equal(exit['exit_code'], 0);
+      assert.equal(exit['timed_out'], false);
+      assert.equal(exit['launch_error'], null);
+      const boundary = readFixtureJson(path.join(attempt, 'boundary.json'));
+      assert.equal(boundary['ok'], false);
+      const boundaryError = boundary['error'];
+      assert.ok(typeof boundaryError === 'string');
+      if (failure === 'timeout') {
+        assert.match(boundaryError, /spawnSync git ETIMEDOUT/);
+      } else {
+        assert.equal(boundaryError, 'git status failed: fixture post-attempt status failure');
+      }
+      assert.equal(fs.readFileSync(path.join(attempt, 'stdout.log'), 'utf8'), stdout);
+      assert.equal(fs.readFileSync(path.join(attempt, 'stderr.log'), 'utf8'), stderr);
+      const native = readFixtureJson(path.join(attempt, 'native.json'));
+      assert.equal(native['outcome'], 'native_success');
+      assert.equal(native['classified_state'], 'boundary_unverified');
+      assert.equal(native['question'], null);
+      assert.equal(native['session_id'], session);
+      assert.deepEqual(native['primary_models'], [model]);
+      assert.deepEqual(native['permission_denials'], [{ tool: denial.tool_name, parameters: denial.tool_input, message: denial.message }]);
+      const receipt = await assertBoundaryBlocked(jobDir, reqFile, 'boundary_unverified', 1);
+      assert.equal(receipt['native_session_id'], session);
+      assert.equal(receipt['permission_denials_total'], 1);
+      const observed = receipt['observed'];
+      assert.ok(isRecord(observed));
+      assert.deepEqual(observed['models'], [model]);
+      assert.equal(observed['model_check'], 'MATCH');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+}
