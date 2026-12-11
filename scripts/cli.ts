@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * @fileoverview Unified v2.0.0 CLI for worker-agent-control (Node 24+ native TypeScript, zero deps).
- * Commands: adapters | budget | discover | run | resume | status | receipt
+ * Commands: adapters | budget | discover | run | resume | status | receipt | ssh-submit | ssh-lookup
  */
 
 import * as path from 'node:path';
@@ -12,6 +12,8 @@ import { isProviderKind, listAdapters } from './src/adapters/registry.ts';
 import { runDiscovery } from './src/core/discover.ts';
 import { receiptJob, resumeJob, runJob, statusJob } from './src/core/executor.ts';
 import { allocateBudget, isTaskGrade, VALID_GRADES } from './src/core/grades.ts';
+import { lookupSshJob, SshJobError, submitSshJob } from './src/core/ssh_jobs.ts';
+import { lookupWorkerSshJob, receiveWorkerSshJob, runWorkerSshJob } from './src/core/ssh_worker.ts';
 import { InputError } from './src/core/types.ts';
 import type { CodexPermissions } from './src/core/types.ts';
 
@@ -28,6 +30,8 @@ const USAGE = [
   '  resume <job-dir> --request <request.json> [--budget-override <json-or-file>] [--answer <answer.json>]',
   '  status <job-dir>',
   '  receipt <job-dir> [--close-open <NOT_RUN|FAIL> --note <reason>]',
+  '  ssh-submit <intent-dir> --config <file> --worker <name> --request <request.json>',
+  '  ssh-lookup <intent-dir> --config <file>',
 ].join('\n');
 
 function printJson(data: unknown): void {
@@ -148,6 +152,39 @@ async function main(): Promise<number> {
       printJson(res.body);
       return res.code;
     }
+    case 'ssh-submit': {
+      const intentDir = needOption(targetDir, '<intent-dir>');
+      const config = needOption(values.config, '--config');
+      const worker = needOption(values.worker, '--worker');
+      const request = needOption(values.request, '--request');
+      printJson(await submitSshJob(intentDir, config, worker, request));
+      return 0;
+    }
+    case 'ssh-lookup': {
+      const intentDir = needOption(targetDir, '<intent-dir>');
+      const config = needOption(values.config, '--config');
+      const reply = await lookupSshJob(intentDir, config);
+      printJson(reply);
+      return reply.status === 'execution_unknown' ? 4 : 0;
+    }
+    case 'ssh-worker-submit': {
+      const jobId = needOption(targetDir, '<job-id>');
+      const config = needOption(values.config, '--config');
+      printJson(await receiveWorkerSshJob(path.resolve(config), fileURLToPath(import.meta.url), jobId));
+      return 0;
+    }
+    case 'ssh-worker-lookup': {
+      const jobId = needOption(targetDir, '<job-id>');
+      const config = needOption(values.config, '--config');
+      printJson(lookupWorkerSshJob(config, jobId));
+      return 0;
+    }
+    case 'ssh-worker-run': {
+      const jobId = needOption(targetDir, '<job-id>');
+      const config = needOption(values.config, '--config');
+      await runWorkerSshJob(config, jobId);
+      return 0;
+    }
     default: {
       throw new InputError(`unknown command: ${command}\n${USAGE}`);
     }
@@ -159,8 +196,9 @@ main()
     process.exitCode = code;
   })
   .catch((err: unknown) => {
-    const code = err instanceof InputError ? 2 : 1;
+    const code = err instanceof InputError || (err instanceof SshJobError && err.reason === 'remote_input_error') ? 2 : 1;
     const message = err instanceof Error ? err.message : String(err);
-    printJson({ ok: false, error: message });
+    const detail = err instanceof SshJobError ? { ...err.identity, reason: err.reason } : {};
+    printJson({ ok: false, ...detail, error: message });
     process.exitCode = code;
   });

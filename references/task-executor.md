@@ -21,6 +21,28 @@ node <skill-dir>/scripts/task_executor.mjs receipt <job-dir>
 
 `run`/`resume`는 foreground의 한정된 실행 묶음이다. 호스트의 진행 세션으로 관측한다. 종료 0은 native 성공 반환(`permission_denials` 수를 확인한다), 75는 열린 체크포인트(capacity, 턴 예산이나 agy `print_timeout`, 세션 관측된 `timeout_checkpoint`, 또는 워커 질문 `input_required`), 1은 실행 실패, 2는 잘못되거나 변경된 입력 또는 답이 필요한 재개(`answer_required`), 3은 중복/lock/종료된 작업 등 재실행 거부, 4는 실행 중이거나 종료가 불명확해 기동하지 않았다는 뜻이다. 75이면 저장된 부분 결과와 상태를 확인하고 동일 요청으로 다음 묶음을 재개한다. v2.0.0 `cli.ts`는 `--budget-override`로 예산(`max_turns`, `print_timeout_seconds`, `attempt_timeout_seconds`, `burst_seconds` 등)을 조정해 재개할 수 있으며(`job.budget_adjustments[]` 감사 기록), `soft_resume_limit`(기본 5회) 초과 시에도 재호출을 거부하지 않고 `continuation_guidance`에 무한 호출 점검용 추가 지침을 회신한다. `input_required`면 질문을 사용자에게 중계하고, 답을 받은 뒤 `--answer`로 재개한다. 한 묶음의 한도가 과업 수명이 아니다.
 
+## SSH 제출과 결과 조회
+
+제어자와 워커 모두에 Node 24+와 같은 스킬을 준비한다. 제어자 로컬 설정의 `workers.<등록명>.ssh`에 기존 OpenSSH `alias`와 워커의 절대 실행 경로 `node`, `cli`, `config`를 지정한다. 워커 설정의 `ssh_receiver`에는 `worker_id`(제어자의 등록명), 작업 설치가 승인된 기존 `job_root`, `workspace`, `provider`, `executable`을 둔다. `workspace`, `job_root`, `executable`은 워커의 절대 경로다. `job_root`는 쓰기 경계에 맞게 워크스페이스 밖이나 Git이 무시하는 위치에 둔다. 설정과 상태 파일은 해당 SSH 계정의 작업 권한 아래에 둔다.
+
+```bash
+node <skill-dir>/scripts/cli.ts ssh-submit <새-intent-dir> --config <제어자.json> --worker <등록명> --request <request.json>
+node <skill-dir>/scripts/cli.ts ssh-lookup <같은-intent-dir> --config <제어자.json>
+```
+
+요청의 `workspace`와 `provider.executable`은 승인된 워커 설정과 일치해야 한다. `prompt_file`은 제어자가 읽을 절대 경로다. 제어자는 고른 경로와 UUID, 요청과 프롬프트를 `intent.json`에 영속 기록하고 한 번 제출한다. 기존 의도 디렉터리에 대한 제출은 거절된다. SSH 접수 응답을 받지 못하면 같은 의도 디렉터리에서 조회한다. 제어자 연결 제한은 5초, 각 SSH 호출은 최대 10초, 복구 호출의 총 예산은 45초다.
+
+워커는 요청과 등록 설정의 실제 작업공간 경로를 대조한다. `write_boundary`가 있으면 작업공간에 첫 작업 파일을 쓰기 전에 기존 Git 배치 검사를 적용한다. 해당 ID의 예약에는 원래 워커 정체성과 정규화 경로, 실행기 정보를 적는다. 분리 실행 프로세스는 그 예약을 다시 대조한 뒤 `accepted.json`을 저장하고 기존 v2 실행을 호출해 `result.json`에 원래 `code`와 `body`를 남긴다. 조회는 워커에서 대조, 읽기, 회신만 수행하며 제어자는 유효한 관측을 별개 파일로 남긴다. 응답의 `worker_id`는 워커 설정에서 읽고 제어자가 원래 등록명·ID를 확인한다.
+
+| 조회 값 | 의미 |
+| --- | --- |
+| `accepted`, `running` | 접수 또는 시작이 기록됐다. `running`은 마지막 영속 상태다. |
+| `finished` | 워커의 한 실행 호출이 종료됐다. `result.code`와 `result.body`에서 성공, 열린 체크포인트, 실패를 확인한다. 마지막 attempt의 `artifact_status`는 각 증거의 제공, 부재, 크기 제한 초과 또는 읽기 실패를 표시한다. 256 KiB 이하의 읽을 수 있는 `native.json`, stdout, stderr, 최종 응답 파일 및 실행기가 관측한 정규화 답변 `answer`를 반환한다. 선택 증거를 읽지 못한 경우에도 검증한 원래 결과를 반환한다. |
+| `execution_unknown`, `reason: record_missing` | 같은 ID에 대한 유효한 `missing` 응답. 실행 여부를 보류하고 최초 ID를 보존한다. |
+| `ok: false` | 전송 실패·시간 초과, 워커 입력 거절(`remote_input_error`), 워커 일반 실패(`remote_failed`), 등록 경로 변경, 응답 형식·정체성 불일치 등을 원래 ID와 오류 사유로 반환한다. |
+
+조회 종료 코드 0은 `accepted`, `running`, `finished`를 관측했다는 뜻이다. 4는 같은 ID의 접수 파일 부재, 1은 조회 실패, 2는 호출 또는 워커 입력 오류다. 예약 뒤 접수 파일이 없는 경우도 기록 부재로 회신하며 파일 읽기 오류와 잘못된 JSON은 실패로 보고한다. 작업의 원래 실행 결과는 `result.code`에 별도로 남는다. 제어자는 제한 시간 동안 SSH 응답을 전용 임시 파일로 회수하고 처리 후 정리한다. SSH 오류 본문에 포함하는 진단은 최대 64 KiB다. 워커 종료나 저장 실패 뒤 상태를 확인할 수 없으면 같은 ID에서 조사하거나 보류한다.
+
 ## 입력
 
 최상위 키는 아래와 정확히 같아야 한다. 예외는 선택 키 `write_boundary` 하나다(「쓰기 경계 (선택)」). schema는 `task-executor-request/2` 그대로이고, 그 키가 없는 요청은 정규화한 요청에도 키가 생기지 않는다. 그래서 키가 생기기 전에 고정된 job도 같은 요청으로 재개된다. 경로는 절대경로다. `request_identity`는 null 이외의 JSON을 그대로 receipt.identity로 반환한다. 공개 프롬프트만 전달하고 비공개 평가 정답이나 비밀값은 넣지 않는다.

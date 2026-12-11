@@ -4,24 +4,35 @@
 
 import * as assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import { isRecord } from '../src/adapters/common.ts';
 import { getAdapter, listAdapters } from '../src/adapters/registry.ts';
 import { runDiscovery } from '../src/core/discover.ts';
 import { receiptJob, resumeJob, runJob, statusJob } from '../src/core/executor.ts';
+import { verifyBoundaryWorkspace } from '../src/core/git_boundary.ts';
 import { allocateBudget, PROVIDER_BUDGET_FLOORS, scaleBudgetForReinvocation } from '../src/core/grades.ts';
 import { evaluateContinuationGuidance } from '../src/core/guardrail.ts';
+import { decodeSshLookupReply, SshLookupReplyError } from '../src/core/ssh_lookup.ts';
 import type { ExecutorRequest } from '../src/core/types.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPTS_DIR = path.resolve(HERE, '..');
 const SKILL_ROOT = path.resolve(SCRIPTS_DIR, '..');
 const CLI_TS = path.join(SCRIPTS_DIR, 'cli.ts');
+
+const SSH_LOOKUP_IDENTITY = { worker_id: 'fixture-worker', job_id: 'fixture-job' };
+const SSH_LOOKUP_HEADER = { schema: 'worker-ssh-lookup/1', ...SSH_LOOKUP_IDENTITY };
+
+function decodeLookupFixture(stdout: string) {
+  return decodeSshLookupReply(stdout, SSH_LOOKUP_IDENTITY.worker_id, SSH_LOOKUP_IDENTITY.job_id);
+}
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -809,3 +820,283 @@ for (const failure of POST_ATTEMPT_GIT_FAILURES) {
     }
   });
 }
+
+test('T12: SSH lookup distinguishes explicit missing, accepted, running and finished', () => {
+  const missing = JSON.stringify({ ...SSH_LOOKUP_HEADER, status: 'missing' });
+  assert.deepEqual(decodeLookupFixture(`${missing}\n`), {
+    ...SSH_LOOKUP_IDENTITY,
+    status: 'execution_unknown',
+    reason: 'record_missing',
+  });
+
+  for (const status of ['accepted', 'running']) {
+    assert.deepEqual(decodeLookupFixture(JSON.stringify({ ...SSH_LOOKUP_HEADER, status })), {
+      ...SSH_LOOKUP_IDENTITY,
+      status,
+    });
+  }
+
+  const results = [
+    { code: 0, body: { ok: true, state: 'returned', receipt: { status: 'PASS' } } },
+    { code: 1, body: { ok: false, state: 'boundary_unverified', receipt: { status: 'FAIL', native_session_id: 'fixture-session' } } },
+    { code: 75, body: { ok: false, state: 'input_required', native_session_id: 'fixture-session' } },
+  ];
+  for (const result of results) {
+    const stdout = JSON.stringify({ ...SSH_LOOKUP_HEADER, status: 'finished', result });
+    assert.deepEqual(decodeLookupFixture(stdout), { ...SSH_LOOKUP_IDENTITY, status: 'finished', result });
+  }
+});
+
+test('T13: SSH lookup rejects invalid replies and missing replies for another identity', () => {
+  const missing = { ...SSH_LOOKUP_HEADER, status: 'missing' };
+  const finished = { ...SSH_LOOKUP_HEADER, status: 'finished' };
+  const invalidReplies = [
+    '',
+    'ssh: connection timed out',
+    '{"schema":"worker-ssh-lookup/1",',
+    'null',
+    JSON.stringify({ ...missing, schema: 'worker-ssh-lookup/2' }),
+    JSON.stringify({ ...missing, worker_id: '' }),
+    JSON.stringify({ ...missing, job_id: undefined }),
+    JSON.stringify({ ...missing, status: 'timeout' }),
+    JSON.stringify({ ...missing, result: { code: 0, body: {} } }),
+    JSON.stringify(finished),
+    JSON.stringify({ ...finished, result: { code: '0', body: {} } }),
+    JSON.stringify({ ...finished, result: { code: 0, body: [] } }),
+  ];
+  for (const stdout of invalidReplies) {
+    assert.throws(() => decodeLookupFixture(stdout), (error: unknown) => {
+      return error instanceof SshLookupReplyError && error.reason === 'malformed_reply';
+    });
+  }
+
+  assert.throws(() => decodeLookupFixture(JSON.stringify({ ...missing, worker_id: 'another-worker' })), {
+    name: 'SshLookupReplyError',
+    reason: 'worker_mismatch',
+  });
+  assert.throws(() => decodeLookupFixture(JSON.stringify({ ...missing, job_id: 'another-job' })), {
+    name: 'SshLookupReplyError',
+    reason: 'job_id_mismatch',
+  });
+});
+
+test('T14: public SSH CLI recovers the same detached job after a lost reply', async () => {
+  const tmp = makeTempDir('wac-v2-ssh-');
+  const workspace = makeGitRepo(path.join(tmp, 'workspace'));
+  const workspaceAlias = path.join(tmp, 'workspace-alias');
+  fs.symlinkSync(workspace, workspaceAlias, 'dir');
+  const go = path.join(tmp, 'release-worker');
+  const jobs = path.join(tmp, 'jobs');
+  const intent = path.join(tmp, 'intent');
+  const receiver = path.join(tmp, 'receiver config.json');
+  const controller = path.join(tmp, 'controller.json');
+  const prompt = path.join(tmp, 'prompt.txt');
+  const request = path.join(tmp, 'request.json');
+  const counts = path.join(tmp, 'submissions.log');
+  const comparisonKey = 'x'.repeat(9 * 1024 * 1024);
+  fs.mkdirSync(jobs);
+  const provider = writeExecutableScript(path.join(tmp, 'fixture-claude'), `
+    const fs = require('node:fs');
+    const prompt = fs.readFileSync(0, 'utf8');
+    fs.appendFileSync('allowed/executions.txt', prompt + '\\n');
+    const timer = setInterval(() => {
+      if (!fs.existsSync(${JSON.stringify(go)})) return;
+      clearInterval(timer);
+      const session = '77777777-7777-4777-8777-777777777777';
+      console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model: 'fixture-sonnet' }));
+      console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'x'.repeat(257 * 1024) }] } }));
+      console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: session, result: 'recovered fixture result' }));
+    }, 25);
+  `);
+  writeExecutableScript(path.join(tmp, 'ssh'), `
+    const fs = require('node:fs');
+    const { spawnSync } = require('node:child_process');
+    const mode = process.env.WAC_SSH_FIXTURE;
+    const remote = process.argv.at(-1);
+    const submit = remote.includes("'ssh-worker-submit'");
+    if (submit) fs.appendFileSync(${JSON.stringify(counts)}, 'submit\\n');
+    if (submit && mode === 'before-send') process.exit(255);
+    const child = spawnSync('/bin/sh', ['-c', remote], { input: fs.readFileSync(0), encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+    if (child.error) throw child.error;
+    if (child.status !== 0) {
+      process.stderr.write(child.stderr || child.stdout);
+      process.exit(child.status ?? 255);
+    }
+    if (mode === 'mismatch') {
+      const reply = JSON.parse(child.stdout);
+      process.stdout.write(JSON.stringify({ ...reply, job_id: 'another-job' }));
+    } else {
+      process.stdout.write(child.stdout);
+    }
+    if (submit && mode === 'drop-reply') process.exitCode = 255;
+    if (mode === 'timeout') require('node:timers/promises').setTimeout(30_000);
+  `);
+  fs.writeFileSync(controller, JSON.stringify({ workers: { 'fixture-worker': { ssh: {
+    alias: 'local-fixture', node: process.execPath, cli: CLI_TS, config: receiver,
+  } } } }));
+  const receiverProfile = { worker_id: 'fixture-worker', job_root: jobs, workspace: workspaceAlias, provider: 'claude', executable: provider };
+  fs.writeFileSync(receiver, JSON.stringify({ ssh_receiver: receiverProfile }));
+  fs.writeFileSync(prompt, 'original prompt');
+  fs.writeFileSync(request, JSON.stringify({
+    schema: 'task-executor-request/2', request_identity: { id: 'fixture' }, comparison_key: comparisonKey,
+    executor_id: 'fixture', evidence_mode: 'fixture', workspace: workspaceAlias, prompt_file: prompt,
+    provider: {
+      kind: 'claude',
+      executable: provider,
+      start_argv: ['-p', '--max-turns', '{max_turns}', '--output-format', 'stream-json'],
+      resume_argv: ['-p', '--resume', '{session_id}', '--max-turns', '{max_turns}', '--output-format', 'stream-json'],
+    },
+    profile: { main_profile_id: 'fixture', sub_profile_id: 'fixture', cli: 'claude', model: null, effort: null, expected_primary_models: ['fixture-sonnet'] },
+    budget: { attempt_timeout_seconds: 15, additional_capacity_attempts: 0, backoff_seconds: 0, burst_seconds: 30, max_turns: 6 },
+    write_boundary: ['allowed'],
+  } satisfies ExecutorRequest));
+
+  const call = (args: string[], mode = '') => {
+    const result = spawnSync(process.execPath, [CLI_TS, ...args, '--config', controller], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      maxBuffer: 16 * 1024 * 1024,
+      env: { ...process.env, PATH: `${tmp}${path.delimiter}${process.env.PATH ?? ''}`, WAC_SSH_FIXTURE: mode },
+    });
+    if (result.error) throw result.error;
+    const body: unknown = JSON.parse(result.stdout);
+    assert.ok(isRecord(body));
+    return { code: result.status, body };
+  };
+
+  try {
+    const submitArgs = ['ssh-submit', intent, '--worker', 'fixture-worker', '--request', request];
+    const failure = call(submitArgs, 'drop-reply');
+    const saved = readFixtureJson(path.join(intent, 'intent.json'));
+    const jobId = saved['job_id'];
+    assert.ok(typeof jobId === 'string');
+    const reserved = readFixtureJson(path.join(jobs, jobId, 'reservation.json'));
+    assert.equal(reserved['workspace'], workspace);
+    assert.equal(reserved['worker_id'], 'fixture-worker');
+    assert.equal(failure.code, 1);
+    assert.equal(failure.body['reason'], 'transport_failed', JSON.stringify(failure.body));
+    assert.equal(failure.body['job_id'], jobId);
+    assert.equal(call(submitArgs).code, 2);
+    const duplicate = spawnSync(process.execPath, [CLI_TS, 'ssh-worker-submit', jobId, '--config', receiver], {
+      input: JSON.stringify(saved['submission']), encoding: 'utf8', timeout: 5_000,
+    });
+    if (duplicate.error) throw duplicate.error;
+    assert.equal(duplicate.status, 2);
+    assert.match(duplicate.stdout, /already reserved/);
+
+    const lookupArgs = ['ssh-lookup', intent];
+    const running = call(lookupArgs);
+    assert.equal(running.code, 0);
+    assert.equal(running.body['job_id'], jobId);
+    assert.ok(['accepted', 'running'].includes(String(running.body['status'])));
+    fs.writeFileSync(go, 'release');
+    let finished = call(lookupArgs);
+    const deadline = performance.now() + 7_000;
+    while (finished.body['status'] !== 'finished' && performance.now() < deadline) {
+      await wait(25);
+      finished = call(lookupArgs);
+    }
+    assert.equal(finished.code, 0);
+    assert.equal(finished.body['status'], 'finished');
+    assert.equal(finished.body['job_id'], jobId);
+    const result = finished.body['result'];
+    assert.ok(isRecord(result) && isRecord(result['body']));
+    assert.equal(result['code'], 0);
+    assert.equal(result['body']['state'], 'returned');
+    const receipt = result['body']['receipt'];
+    assert.ok(isRecord(receipt) && receipt['comparison_key'] === comparisonKey);
+    const evidence = finished.body['evidence'];
+    assert.ok(isRecord(evidence) && typeof evidence['native_json'] === 'string' && isRecord(evidence['artifact_status']));
+    assert.match(evidence['native_json'], /77777777-7777-4777-8777-777777777777/);
+    assert.equal(evidence['artifact_status']['stdout'], 'too_large');
+    assert.equal(evidence['stdout'], undefined);
+    assert.equal(evidence['answer'], 'recovered fixture result');
+    assert.equal(fs.readFileSync(path.join(workspace, 'allowed/executions.txt'), 'utf8'), 'original prompt\n');
+
+    const stderr = path.join(jobs, jobId, 'executor/attempts/attempt-0001/stderr.log');
+    if (process.getuid?.() !== 0) {
+      fs.chmodSync(stderr, 0);
+      try {
+        const reply = call(lookupArgs);
+        assert.equal(reply.code, 0);
+        assert.equal(reply.body['status'], 'finished');
+        const available = reply.body['evidence'];
+        assert.ok(isRecord(available) && isRecord(available['artifact_status']));
+        assert.equal(available['artifact_status']['stderr'], 'unreadable');
+        assert.equal(available['answer'], 'recovered fixture result');
+      } finally {
+        fs.chmodSync(stderr, 0o600);
+      }
+    }
+    const prior = fs.readdirSync(intent).filter((file) => file.startsWith('observation-')).sort();
+    assert.ok(prior.length >= 2);
+
+    const mismatch = call(lookupArgs, 'mismatch');
+    assert.equal(mismatch.code, 1);
+    assert.equal(mismatch.body['reason'], 'job_id_mismatch', JSON.stringify(mismatch.body));
+    const timeout = call(lookupArgs, 'timeout');
+    assert.equal(timeout.code, 1);
+    assert.equal(timeout.body['reason'], 'transport_timeout', JSON.stringify(timeout.body));
+    assert.deepEqual(fs.readdirSync(intent).filter((file) => file.startsWith('observation-')).sort(), prior);
+    assert.equal(fs.readFileSync(counts, 'utf8'), 'submit\n');
+
+    const missingIntent = path.join(tmp, 'missing-intent');
+    const beforeSend = call(['ssh-submit', missingIntent, '--worker', 'fixture-worker', '--request', request], 'before-send');
+    assert.equal(beforeSend.body['reason'], 'transport_failed', JSON.stringify(beforeSend.body));
+    const missingId = beforeSend.body['job_id'];
+    assert.ok(typeof missingId === 'string');
+    const missingJob = path.join(jobs, missingId);
+    fs.mkdirSync(missingJob);
+    const missing = call(['ssh-lookup', missingIntent]);
+    assert.equal(missing.code, 4);
+    assert.equal(missing.body['status'], 'execution_unknown');
+    assert.equal(missing.body['job_id'], beforeSend.body['job_id']);
+    assert.equal(fs.readFileSync(counts, 'utf8'), 'submit\nsubmit\n');
+    fs.writeFileSync(path.join(missingJob, 'accepted.json'), '{');
+    const invalidAcceptance = call(['ssh-lookup', missingIntent]);
+    assert.equal(invalidAcceptance.code, 2);
+    assert.match(String(invalidAcceptance.body['error']), /cannot decode JSON.*accepted\.json/);
+
+    const changedIdentity = randomUUID();
+    const reservedJob = path.join(jobs, changedIdentity);
+    fs.mkdirSync(reservedJob);
+    fs.writeFileSync(path.join(reservedJob, 'reservation.json'), JSON.stringify({ ...reserved, job_id: changedIdentity }));
+    const reservedPrompt = path.join(reservedJob, 'prompt.txt');
+    fs.writeFileSync(reservedPrompt, 'changed worker must not run');
+    fs.writeFileSync(path.join(reservedJob, 'request.json'), JSON.stringify({
+      ...readFixtureJson(path.join(jobs, jobId, 'request.json')), prompt_file: reservedPrompt,
+    }));
+    fs.writeFileSync(receiver, JSON.stringify({ ssh_receiver: { ...receiverProfile, worker_id: 'other-worker' } }));
+    const refused = spawnSync(process.execPath, [CLI_TS, 'ssh-worker-run', changedIdentity, '--config', receiver], { encoding: 'utf8' });
+    if (refused.error) throw refused.error;
+    assert.equal(refused.status, 2);
+    assert.match(refused.stdout, /differs from the original reservation/);
+    assert.deepEqual(fs.readdirSync(reservedJob).sort(), ['prompt.txt', 'request.json', 'reservation.json']);
+
+    const unignored = path.join(workspace, '..jobs');
+    fs.mkdirSync(unignored);
+    fs.writeFileSync(receiver, JSON.stringify({ ssh_receiver: { ...receiverProfile, job_root: unignored } }));
+    const unsafeIntent = path.join(tmp, 'unsafe-intent');
+    const input = call(['ssh-submit', unsafeIntent, '--worker', 'fixture-worker', '--request', request]);
+    assert.equal(input.code, 2);
+    assert.equal(input.body['reason'], 'remote_input_error');
+    assert.equal(input.body['job_id'], readFixtureJson(path.join(unsafeIntent, 'intent.json'))['job_id']);
+    assert.match(String(input.body['error']), /job directory inside workspace must be Git-ignored/);
+    assert.deepEqual(fs.readdirSync(unignored), []);
+
+    const malformed = path.join(tmp, 'malformed-workspace.json');
+    fs.writeFileSync(malformed, JSON.stringify({ ...readFixtureJson(request), workspace: path.join(prompt, 'child') }));
+    const malformedIntent = path.join(tmp, 'malformed-intent');
+    const invalidWorkspace = call(['ssh-submit', malformedIntent, '--worker', 'fixture-worker', '--request', malformed]);
+    assert.equal(invalidWorkspace.code, 2);
+    assert.equal(invalidWorkspace.body['reason'], 'remote_input_error');
+    assert.equal(invalidWorkspace.body['job_id'], readFixtureJson(path.join(malformedIntent, 'intent.json'))['job_id']);
+    assert.match(String(invalidWorkspace.body['error']), /non-directory path component/);
+    assert.deepEqual(fs.readdirSync(unignored), []);
+    fs.appendFileSync(path.join(workspace, '.git/info/exclude'), '\n/..jobs/\n');
+    verifyBoundaryWorkspace(workspace, path.join(unignored, randomUUID()));
+  } finally {
+    fs.writeFileSync(go, 'release');
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

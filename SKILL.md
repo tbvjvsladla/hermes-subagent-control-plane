@@ -55,6 +55,8 @@ metadata:
 
 [실행·검증 계약](references/execution.md)을 읽고 선택 CLI의 네이티브 구문으로 호출한다. `discover.py`는 **읽기 전용 연결 확인 전용**이며 자유 작업을 실행하는 우회 진입점이 아니다.
 
+승인된 OpenSSH 경로에서 v2 작업을 제출할 때는 [`ssh-submit`과 `ssh-lookup`](references/task-executor.md#ssh-제출과-결과-조회)을 사용한다. 제출 응답이 끊겼으면 최초 `intent-dir`로 조회한다. `execution_unknown`에는 원래 ID를 보존하고 판단을 보류한다.
+
 프로필을 선택한 본작업에도 같은 workspace·provider·진입 지침을 적용한다. 연결 receipt의 워커명·경로·provider를 실제 호출과 대조한다. 특정 워커의 연결 성공을 다른 워커의 성공으로 재사용하지 않는다. 프로필 변경은 기존 연결 근거의 관련 조건을 다시 확인하는 시점이다.
 
 - 요청 원문, 승인된 범위, 기존 plan/checklist·재개 지점, 필요한 근거 경로, 금지 범위, 기대 산출물·검증을 프롬프트에 전달한다. 현재 하네스의 지시를 워커 프로젝트의 승인으로 확대하지 않는다.

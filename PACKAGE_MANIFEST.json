@@ -8,7 +8,7 @@
     "config.json",
     "__pycache__"
   ],
-  "file_count": 37,
+  "file_count": 41,
   "files": [
     {
       "path": ".gitignore",
@@ -27,7 +27,7 @@
     },
     {
       "path": "SKILL.md",
-      "bytes": 16604,
+      "bytes": 16914,
       "mode": "0644"
     },
     {
@@ -77,7 +77,7 @@
     },
     {
       "path": "references/task-executor.md",
-      "bytes": 23104,
+      "bytes": 27030,
       "mode": "0644"
     },
     {
@@ -92,7 +92,7 @@
     },
     {
       "path": "scripts/checks/wac_v2.test.ts",
-      "bytes": 39755,
+      "bytes": 55179,
       "mode": "0644"
     },
     {
@@ -102,7 +102,7 @@
     },
     {
       "path": "scripts/cli.ts",
-      "bytes": 6195,
+      "bytes": 8082,
       "mode": "0644"
     },
     {
@@ -167,12 +167,12 @@
     },
     {
       "path": "scripts/src/core/executor.ts",
-      "bytes": 55295,
+      "bytes": 55842,
       "mode": "0644"
     },
     {
       "path": "scripts/src/core/git_boundary.ts",
-      "bytes": 8622,
+      "bytes": 8659,
       "mode": "0644"
     },
     {
@@ -183,6 +183,26 @@
     {
       "path": "scripts/src/core/guardrail.ts",
       "bytes": 4152,
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/src/core/ssh_files.ts",
+      "bytes": 1539,
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/src/core/ssh_jobs.ts",
+      "bytes": 9575,
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/src/core/ssh_lookup.ts",
+      "bytes": 6086,
+      "mode": "0644"
+    },
+    {
+      "path": "scripts/src/core/ssh_worker.ts",
+      "bytes": 11922,
       "mode": "0644"
     },
     {

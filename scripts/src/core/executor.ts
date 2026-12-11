@@ -745,6 +745,7 @@ async function runSingleAttempt(
   promptPayload: string,
   burstNumber: number,
   answerTurn: number | null,
+  captureFinalText: boolean,
 ): Promise<{ result: string; activeMs: number }> {
   const attemptNo = job.attempts.length + 1;
   const attemptDir = path.join(jobDir, 'attempts', `attempt-${String(attemptNo).padStart(4, '0')}`);
@@ -1034,6 +1035,15 @@ async function runSingleAttempt(
     job.pending_answer_turn = null;
   }
 
+  if (captureFinalText && obs.finalText !== null) {
+    try {
+      fs.writeFileSync(path.join(attemptDir, 'observed-final.txt'), obs.finalText, { flag: 'wx', mode: 0o600, flush: true });
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      observationErrors.push(`cannot save the observed final answer: ${detail}`);
+    }
+  }
+
   let nativeWriteError: string | undefined;
   try {
     saveAtomicJson(path.join(attemptDir, 'native.json'), {
@@ -1081,6 +1091,7 @@ async function runBurst(
   initialMode: 'start' | 'resume',
   initialPrompt: string,
   answerTurn: number | null,
+  captureFinalText = false,
 ): Promise<ExecutorCommandResult> {
   const burstStartedUtc = utcNow();
   const burstStartedMs = performance.now();
@@ -1115,6 +1126,7 @@ async function runBurst(
       promptForAttempt,
       burstNo,
       answerTurn,
+      captureFinalText,
     );
     ranAny = true;
     activeSum += activeMs;
@@ -1181,7 +1193,7 @@ async function runBurst(
 }
 
 /** Starts a new job in a fresh directory using the ProviderAdapter for request.provider.kind. */
-export async function runJob(jobDirInput: string, requestFile: string): Promise<ExecutorCommandResult> {
+export async function runJob(jobDirInput: string, requestFile: string, options?: { readonly captureFinalText: boolean }): Promise<ExecutorCommandResult> {
   const jobDir = path.resolve(jobDirInput);
   const norm = normalizeRequest(requestFile);
   if (norm.writeBoundary !== null) {
@@ -1243,7 +1255,7 @@ export async function runJob(jobDirInput: string, requestFile: string): Promise<
       write_boundary: norm.writeBoundary,
     };
     saveAtomicJson(path.join(jobDir, 'job.json'), job);
-    return await runBurst(jobDir, job, norm, adapter, 'start', norm.promptText, null);
+    return await runBurst(jobDir, job, norm, adapter, 'start', norm.promptText, null, options?.captureFinalText);
   } finally {
     unlock();
   }

@@ -129,7 +129,8 @@ export function verifyBoundaryWorkspace(workspace: string, jobDir: string): void
   }
   const jobResolved = path.resolve(jobDir);
   const rel = path.relative(wsReal, jobResolved);
-  if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+  const outside = rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  if (!outside) {
     const ignored = runGit(wsReal, ['check-ignore', '-q', '--', rel]);
     if (ignored.status !== 0) {
       throw new InputError('write_boundary job directory inside workspace must be Git-ignored');
