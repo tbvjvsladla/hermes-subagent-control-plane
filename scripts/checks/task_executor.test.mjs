@@ -1,5 +1,5 @@
 // Checks of task_executor.mjs with EXPLICIT FAKE native child processes (test fixtures only: real spawn, real exit codes, raw files). They are not production
-// mocks, not evidence of any real model profile, availability or campaign readiness, and no real worker CLI, network, LLM or target project is ever started.
+// mocks, not evidence of any real model profile or availability, and no real worker CLI, network, LLM or target project is ever started.
 // The write-boundary checks run the real `git` on fixture repositories created under TMPDIR.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -544,10 +544,10 @@ test('observeCodex follows the installed run_codex.py contract: exact structured
 });
 
 // ------------------------------------------------------------------------------------------------------------ separation from evaluation
-test('the executor reports execution only: no evaluation receipt/checks, no Harness2 call, no other-skill dependency in its source', async () => {
+test('the executor reports execution only: no evaluation receipt/checks, no evaluator call, no other-skill dependency in its source', async () => {
   const full = fs.readFileSync(EXECUTOR, 'utf8');
   const source = full.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  assert.ok(!/harness2/i.test(source), 'no Harness2 name outside comments');
+  assert.ok(!/SKILL\.md|skills\//.test(source), 'no other-skill path outside comments');
   assert.ok(!/evaluation-receipt|evaluator_id|cli\.mjs|worker-agent-control|discover\.py|run_codex\.py/.test(source));
   assert.ok(!/shell:\s*true|\bexec\(|execSync|execFile/.test(source));
   assert.ok(!/ignore-user-config|dangerously/.test(source.replace(/const FORBIDDEN_TOKENS[\s\S]*?\]\);/, '')));

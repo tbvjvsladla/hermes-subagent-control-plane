@@ -27,7 +27,7 @@
     },
     {
       "path": "SKILL.md",
-      "bytes": 16914,
+      "bytes": 16650,
       "mode": "0644"
     },
     {
@@ -62,22 +62,22 @@
     },
     {
       "path": "references/adaptation.md",
-      "bytes": 9628,
+      "bytes": 8903,
       "mode": "0644"
     },
     {
       "path": "references/builder-write-boundary.md",
-      "bytes": 4566,
+      "bytes": 4587,
       "mode": "0644"
     },
     {
       "path": "references/execution.md",
-      "bytes": 19183,
+      "bytes": 19187,
       "mode": "0644"
     },
     {
       "path": "references/task-executor.md",
-      "bytes": 27030,
+      "bytes": 27001,
       "mode": "0644"
     },
     {
@@ -87,7 +87,7 @@
     },
     {
       "path": "scripts/checks/task_executor.test.mjs",
-      "bytes": 123212,
+      "bytes": 123205,
       "mode": "0644"
     },
     {

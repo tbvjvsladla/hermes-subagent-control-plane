@@ -1,6 +1,6 @@
 # 중립 작업 실행기
 
-Node.js 24+ 기본 모듈만 사용하는 통합 TypeScript CLI `scripts/cli.ts`(`scripts/src/core/` + `scripts/src/adapters/{claude,codex,agy}.ts`)와 하위 호환 실행기 `scripts/task_executor.mjs`다. 하나의 공개 요청을 기존 Claude Code·Codex·Antigravity CLI(agy)로 실행하고 stdout/stderr·PID·native session·첫 종료 결과와 중립 실행 receipt를 남긴다. 실제 평가·main/sub 배치·캠페인 제어는 호출자가 소유한다. 이 실행기는 다른 도구를 선택하거나 부르지 않는다.
+Node.js 24+ 기본 모듈만 사용하는 통합 TypeScript CLI `scripts/cli.ts`(`scripts/src/core/` + `scripts/src/adapters/{claude,codex,agy}.ts`)와 하위 호환 실행기 `scripts/task_executor.mjs`다. 하나의 공개 요청을 기존 Claude Code·Codex·Antigravity CLI(agy)로 실행하고 stdout/stderr·PID·native session·첫 종료 결과와 중립 실행 receipt를 남긴다. 실제 평가·main/sub 배치·작업 흐름 제어는 호출자가 소유한다. 이 실행기는 다른 도구를 선택하거나 부르지 않는다.
 
 ```bash
 # v2.0.0 통합 TypeScript CLI (권장: 어댑터·예산표·--budget-override·비차단 continuation_guidance 지원)
@@ -128,7 +128,7 @@ Claude 계열의 미지정 model/effort는 **명시적인 null**로 둔다. 그 
 - `boundary_violation`과 `boundary_unverified`는 종료 코드 1과 receipt `FAIL`로 닫힌다. 질문 중계·재개·capacity 재시도는 차단된다. 원시 stdout·stderr와 이미 생성된 최종 응답 파일을 보존한다. `native.json`에는 native 결과와 최종 판정을 따로 기록한다. v2의 필드는 `outcome`과 `classified_state`이고, v1의 필드는 `native_outcome`과 `result_state`다. Receipt에는 관측된 세션·모델·누적 거부 수를 반영한다.
 - v2에서 경계 실패와 Codex 최종 응답 파일 읽기 오류가 겹치면, 확보한 이벤트를 최종 응답 파일 없이 다시 해석하고 그 읽기 오류를 `native.json`의 `errors`에 함께 남긴다. 경계 실패 뒤 `native.json` 쓰기가 실패하면 `job.json`의 해당 `attempts` 항목에 `native_write_error`를 남기고 종료 판정과 receipt `FAIL`을 저장한다.
 - 답변을 실은 attempt에는 `answer_turn`을 기록한다. v2에서 native `capacity`가 경계 실패와 겹치면 고정 답변은 `answers_recorded`에만 포함한다.
-- 한계: Git이 무시하는 경로의 쓰기와 HEAD 밖 ref의 변경은 보지 못한다. workspace가 지휘 프로젝트 자신이면 그 프로젝트가 무시하는 임시 폴더·과업 문서·캠페인 기록이 여기에 든다. 워커 프롬프트에 과업 문서·캠페인 파일을 만들지 말라고 적는다.
+- 한계: Git이 무시하는 경로의 쓰기와 HEAD 밖 ref의 변경은 보지 못한다. workspace가 지휘 프로젝트 자신이면 그 프로젝트가 Git에서 제외한 임시 폴더나 작업 기록이 여기에 든다. 워커 프롬프트에 그런 경로에 쓰지 말라고 적는다.
 
 ## 상태와 근거
 
@@ -181,4 +181,4 @@ Claude JSON wrapper와 stream-json을 해석한다. 주 모델 근거는 stream�
 
 공개 metric wall_ms는 실패·재시도·관측 backoff·local overhead를 포함한 실행 묶음별 실측 경과시간의 합이다. active native time과 backoff는 job.bursts에 따로 남기며 off-process 재개 사이의 미관측 공백은 합산하지 않는다. compute/cost/tokens는 신뢰할 계층별 근거가 없으므로 null이다. native 누적 사용량은 raw에 보존하고 호출별 비용으로 전환하지 않는다.
 
-자체 fixture 검사: 전용 빈 임시 폴더를 TMPDIR로 지정해 `node --test <skill-dir>/scripts/checks/task_executor.test.mjs`. 가짜 agy 자식과 임시 Git 저장소로 agy 해석과 쓰기 경계도 검사한다. 실제 CLI·모델 가용성·재개·원격 캠페인은 별도로 관측한다. source는 Node24+ API를 사용하며 설치 당시 실제 검사는 Node26.7.0에서 수행했다. 자식 process group 밖의 외부 효과는 추적하지 않는다.
+자체 fixture 검사: 전용 빈 임시 폴더를 TMPDIR로 지정해 `node --test <skill-dir>/scripts/checks/task_executor.test.mjs`. 가짜 agy 자식과 임시 Git 저장소로 agy 해석과 쓰기 경계도 검사한다. 실제 CLI·모델 가용성·재개·원격 실행은 별도로 관측한다. source는 Node24+ API를 사용하며 설치 당시 실제 검사는 Node26.7.0에서 수행했다. 자식 process group 밖의 외부 효과는 추적하지 않는다.

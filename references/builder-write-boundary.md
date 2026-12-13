@@ -6,7 +6,7 @@ Linux aarch64/x86_64의 Landlock ABI3 이상, Python3.9 이상, Claude Code2.1.2
 
 ## 호출 준비
 
-과업 plan에 이번 source/check 경로와 필요한 검증을 정한다. 작성 워커만 사용하는 새 전용 폴더를 만들고 기존 소스는 `copy2` 등으로 분리 복사한다. 보호 원본·제품과 hardlink를 공유하지 않는다. 실행 중 다른 주체가 write root를 수정하지 않도록 과업 실행을 직렬화한다. helper·설정·ledger를 write root 밖의 지휘자 소유 경로에 둔다.
+호출 전에 이번 source/check 경로와 필요한 검증을 정해 기록한다. 작성 워커만 사용하는 새 전용 폴더를 만들고 기존 소스는 `copy2` 등으로 분리 복사한다. 보호 원본·제품과 hardlink를 공유하지 않는다. 실행 중 다른 주체가 write root를 수정하지 않도록 과업 실행을 직렬화한다. helper·설정·ledger를 write root 밖의 지휘자 소유 경로에 둔다.
 
 ```bash
 python3 <skill-dir>/scripts/prepare_builder_guard.py \
@@ -33,4 +33,4 @@ python3 <skill-dir>/scripts/prepare_builder_guard.py \
 
 실행 근거에는 준비 receipt, per-call settings/config, 원래 command와 wrapped command ledger, 실제 Native 이벤트·거부·종료 결과를 남긴다. 경계 검증과 업무 검증·최종 수용을 구분한다.
 
-공식 계약: [Claude Code hooks](https://code.claude.com/docs/en/hooks)의 PreToolUse `updatedInput`, `onFailure: block`. 과업별 qualification과 독립 검토는 해당 plan/checklist에 기록한다.
+공식 계약: [Claude Code hooks](https://code.claude.com/docs/en/hooks)의 PreToolUse `updatedInput`, `onFailure: block`. 과업별 qualification과 독립 검토는 지휘 프로젝트의 과업 기록에 남긴다.
