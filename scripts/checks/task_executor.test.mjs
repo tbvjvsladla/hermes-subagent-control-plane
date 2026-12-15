@@ -544,10 +544,104 @@ test('observeCodex follows the installed run_codex.py contract: exact structured
 });
 
 // ------------------------------------------------------------------------------------------------------------ separation from evaluation
+// Removes // and /* */ comments while keeping string, template and regex literals intact. A `/` counts as a regex start only after an
+// operator, an opening bracket or a keyword such as `return`; a regex right after `)` (as in `if (x) /re/`) is read as division.
+const REGEX_AFTER_WORD = new Set(['return', 'typeof', 'case', 'do', 'else', 'in', 'of', 'new', 'delete', 'void', 'throw', 'instanceof', 'yield', 'await']);
+function stripComments(code) {
+  let out = '';
+  let i = 0;
+  let lastCode = '';
+  let depth = 0;
+  const templates = [];
+  const regexAllowed = () => {
+    if (lastCode === '' || /[(,=:[!&|?{};+\-*%<>~^]/.test(lastCode)) return true;
+    const word = /([A-Za-z_$][\w$]*)\s*$/.exec(out);
+    return word !== null && REGEX_AFTER_WORD.has(word[1]) && /[\w$]/.test(lastCode);
+  };
+  const quotedEnd = (quote) => {
+    let j = i + 1;
+    while (j < code.length && code[j] !== quote) j += code[j] === '\\' ? 2 : 1;
+    return j + 1;
+  };
+  const templateText = () => {
+    let j = i;
+    while (j < code.length && code[j] !== '`' && !(code[j] === '$' && code[j + 1] === '{')) j += code[j] === '\\' ? 2 : 1;
+    out += code.slice(i, j);
+    i = j;
+    if (code[i] === '`') {
+      out += '`';
+      i += 1;
+      lastCode = '`';
+    } else {
+      out += '${';
+      i += 2;
+      templates.push(depth);
+      depth = 0;
+      lastCode = '{';
+    }
+  };
+  while (i < code.length) {
+    const c = code[i];
+    const next = code[i + 1];
+    if (c === '/' && next === '/') {
+      while (i < code.length && code[i] !== '\n') i += 1;
+    } else if (c === '/' && next === '*') {
+      const end = code.indexOf('*/', i + 2);
+      i = end < 0 ? code.length : end + 2;
+      out += ' ';
+    } else if (c === "'" || c === '"') {
+      const j = quotedEnd(c);
+      out += code.slice(i, j);
+      i = j;
+      lastCode = c;
+    } else if (c === '`') {
+      out += '`';
+      i += 1;
+      templateText();
+    } else if (c === '}' && templates.length > 0 && depth === 0) {
+      depth = templates.pop();
+      out += '}';
+      i += 1;
+      templateText();
+    } else if (c === '/' && regexAllowed()) {
+      let j = i + 1;
+      let inClass = false;
+      while (j < code.length && (inClass || code[j] !== '/')) {
+        if (code[j] === '\\') j += 1;
+        else if (code[j] === '[') inClass = true;
+        else if (code[j] === ']') inClass = false;
+        j += 1;
+      }
+      j += 1;
+      while (/[a-z]/i.test(code[j] ?? '')) j += 1;
+      out += code.slice(i, j);
+      i = j;
+      lastCode = '/';
+    } else {
+      if (c === '{') depth += 1;
+      if (c === '}') depth -= 1;
+      if (!/\s/.test(c)) lastCode = c;
+      out += c;
+      i += 1;
+    }
+  }
+  return out;
+}
+
 test('the executor reports execution only: no evaluation receipt/checks, no evaluator call, no other-skill dependency in its source', async () => {
   const full = fs.readFileSync(EXECUTOR, 'utf8');
-  const source = full.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  assert.ok(!/SKILL\.md|skills\//.test(source), 'no other-skill path outside comments');
+  const source = stripComments(full);
+  for (const declaration of ['export const SCHEMA =', 'function receiptBody(', 'const GIT_LOCATION_VARS =', 'export async function main(']) {
+    assert.equal(source.split(declaration).length - 1, 1, `comment stripping keeps \`${declaration}\` exactly once`);
+  }
+  const specifiers = [
+    ...[...source.matchAll(/\bfrom\s*(['"])([^'"]*)\1/g)].map((m) => m[2]),
+    ...[...source.matchAll(/\bimport\s*\(\s*(['"`])([^'"`]*)\1\s*\)/g)].map((m) => m[2]),
+    ...[...source.matchAll(/^\s*import\s*(['"])([^'"]*)\1/gm)].map((m) => m[2]),
+  ];
+  assert.ok(specifiers.length > 0, 'import specifiers found');
+  assert.deepEqual(specifiers.filter((s) => !s.startsWith('node:')), [], 'every import is a node: built-in');
+  assert.ok(!/skill\.md|skills\//i.test(source), 'no other-skill path outside comments');
   assert.ok(!/evaluation-receipt|evaluator_id|cli\.mjs|worker-agent-control|discover\.py|run_codex\.py/.test(source));
   assert.ok(!/shell:\s*true|\bexec\(|execSync|execFile/.test(source));
   assert.ok(!/ignore-user-config|dangerously/.test(source.replace(/const FORBIDDEN_TOKENS[\s\S]*?\]\);/, '')));

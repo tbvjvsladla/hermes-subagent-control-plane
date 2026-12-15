@@ -18,7 +18,7 @@
 
 - 인증 확인: 대상 workdir에서 `codex login status`. `auth.json` 파일 존재를 유효 인증의 유일한 조건으로 삼지 않는다. 키 기반·기존 저장소 설정도 유지하며 실제 호출로 확인한다.
 - discovery: `codex exec -C <WS> -s read-only --json --output-schema <schema> -o <OUT/identity.json> -`. prompt는 stdin. 이 호출만 read-only로 제한하며 대상 `.codex/config.toml`을 수정하지 않는다. 실제 선택된 권한은 실행 로그에서도 확인한다. 제한 적용 실패는 연결 성공이 아니다.
-- 호스트가 read-only sandbox를 실행할 수 없다면 실패를 보존한다. 기존 워커 프로필 사용을 별도로 승인받은 경우에만 discover.py의 `--codex-permissions inherit`로 새 attempt를 실행한다. 이는 sandbox 인자를 생략해 기존 설정을 따르는 것이며 설정 파일이나 credentials를 바꾸지 않는다. 대상의 Codex 권한 설정이 전체 접근(예: `default_permissions = ":danger-full-access"`)이면 파일 비수정은 과제 지시·호출 전후 관측으로만 확인하고 OS read-only sandbox로 강제했다고 보고하지 않는다.
+- 호스트가 read-only sandbox를 실행할 수 없다면 실패를 보존한다. 기존 워커 프로필 사용을 별도로 승인받은 경우에만 discover.py의 `--codex-permissions inherit`로 새 attempt를 실행한다. 이는 sandbox 인자(`-s`)를 생략해 기존 설정을 따르는 것이며 설정 파일이나 credentials를 바꾸지 않는다. 대상의 Codex 권한 설정이 읽기 전용이 아니면(예: `default_permissions = ":danger-full-access"`) 파일 비수정은 과제 지시·호출 전후 관측으로만 확인하고 OS read-only sandbox로 강제했다고 보고하지 않는다.
 - 본작업: `codex exec -C <WS> --json -o <OUT/final.txt> -`. 모델을 정했을 때만 `-m`을 더한다. 권한은 대상 프로젝트와 현재 사용자/managed 정책을 유지한다. 대상 프로젝트의 native 권한 설정(예: `.codex/config.toml`)에 legacy sandbox 설정을 덧붙이지 않는다. 사용자 승인 없이 `--dangerously-bypass-approvals-and-sandbox`, `--ignore-user-config`, `--ignore-rules`를 더하지 않는다.
 - Codex `-p`는 print가 아니라 profile이다. Claude `--max-turns`를 Codex에 전달하지 않는다. 시간 예산은 호스트가 추적하며 실행 CLI의 세션·체크포인트로 이어받는다.
 - JSONL `error`/`turn.failed`·최종 메시지·exit code를 함께 확인한다. `item.completed`만으로 전체 성공을 선언하지 않는다. `-o` 최종 JSON/텍스트와 JSONL 이벤트 로그는 다른 파일로 보관한다.
@@ -57,7 +57,7 @@
 
 다른 CLI나 지휘자의 직접 처리가 필요하면 실행자를 바꾸는 이유와 기존 요청의 수용 범위를 확인하고 별도 attempt로 남긴다. 변경 실행을 원래 provider의 성공으로 집계하지 않는다. 인증·권한 거부·사용자 중지·정체성 불일치·미해결 실행 상태는 그대로 보고한다.
 
-공유 workspace의 본작업은 provider와 무관하게 실행기의 `write_boundary`로 사후 Git 대조를 할 수 있다([중립 작업 실행기](task-executor.md) 「쓰기 경계 (선택)」). Git이 무시하는 경로(예: workspace가 지휘 프로젝트 자신일 때 그 프로젝트가 Git에서 제외한 임시 폴더나 작업 기록)의 쓰기는 기준선에 들어가지 않아 보지 못한다. 그래서 워커 프롬프트에 그런 경로에 쓰지 말라고 적는다.
+공유 workspace의 본작업은 provider와 무관하게 실행기의 `write_boundary`로 사후 Git 대조를 할 수 있다([중립 작업 실행기](task-executor.md) 「쓰기 경계 (선택)」). Git이 무시하는 경로(예: workspace가 지휘 프로젝트 자신일 때 그 프로젝트가 Git에서 제외한 임시 폴더나 작업 기록)의 쓰기는 기준선에 들어가지 않아 보지 못한다. 그래서 워커 프롬프트에 그 임시 폴더나 작업 기록에 쓰지 말라고 적는다.
 
 ## 워커 질문 중계
 

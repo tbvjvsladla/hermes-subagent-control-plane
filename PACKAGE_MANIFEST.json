@@ -27,7 +27,7 @@
     },
     {
       "path": "SKILL.md",
-      "bytes": 16650,
+      "bytes": 16687,
       "mode": "0644"
     },
     {
@@ -62,7 +62,7 @@
     },
     {
       "path": "references/adaptation.md",
-      "bytes": 8903,
+      "bytes": 9006,
       "mode": "0644"
     },
     {
@@ -72,12 +72,12 @@
     },
     {
       "path": "references/execution.md",
-      "bytes": 19187,
+      "bytes": 19221,
       "mode": "0644"
     },
     {
       "path": "references/task-executor.md",
-      "bytes": 27001,
+      "bytes": 27029,
       "mode": "0644"
     },
     {
@@ -87,7 +87,7 @@
     },
     {
       "path": "scripts/checks/task_executor.test.mjs",
-      "bytes": 123205,
+      "bytes": 126562,
       "mode": "0644"
     },
     {

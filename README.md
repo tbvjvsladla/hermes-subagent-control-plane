@@ -113,7 +113,7 @@ node <skill-dir>/scripts/cli.ts resume <같은-job-dir> --request <같은-reques
 
 ## 자체 시험
 
-실제 CLI·네트워크·모델을 부르지 않는 오프라인 fixture 시험입니다(총 122건).
+실제 CLI·네트워크·모델을 부르지 않는 오프라인 fixture 시험입니다(총 127건).
 
 ```bash
 T=$(mktemp -d) && TMPDIR=$T node --test <skill-dir>/scripts/checks/wac_v2.test.ts
